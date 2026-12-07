@@ -52,7 +52,7 @@ class UserService:
         ctx.require(Permission.USERS_MANAGE)
         identifiant = validate_identifiant(identifiant)
         nom = validate_name(nom, "Nom")
-        prenom = validate_name(prenom, "Prénom")
+        prenom = validate_name(prenom, "Prénom",clean=False)
         if password is not None:
             validate_password_policy(password, identifiant)
         temporary = password or generate_temporary_password()

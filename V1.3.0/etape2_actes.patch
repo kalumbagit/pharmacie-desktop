@@ -1,0 +1,3191 @@
+diff -ruN a/app/core/enums.py b/app/core/enums.py
+--- a/app/core/enums.py	2026-12-03 14:36:27.628034130 +0000
++++ b/app/core/enums.py	2026-12-03 14:36:27.627038898 +0000
+@@ -71,3 +71,33 @@
+     def values(cls) -> tuple[str, ...]:
+         return tuple(item.value for item in cls)
+ 
++
++class Departement(StrEnum):
++    """Départements de l'établissement : sert à ventiler les recettes (rapports, factures)."""
++
++    CONSULTATION = "CONSULTATION"
++    LABORATOIRE = "LABORATOIRE"
++    IMAGERIE = "IMAGERIE"
++    MATERNITE = "MATERNITE"
++    SOINS = "SOINS"
++    HOSPITALISATION = "HOSPITALISATION"
++    AUTRE = "AUTRE"
++
++    @property
++    def label(self) -> str:
++        return DEPARTEMENT_LABELS[self.value]
++
++    @classmethod
++    def values(cls) -> tuple[str, ...]:
++        return tuple(item.value for item in cls)
++
++
++DEPARTEMENT_LABELS = {
++    "CONSULTATION": "Consultation",
++    "LABORATOIRE": "Laboratoire",
++    "IMAGERIE": "Imagerie",
++    "MATERNITE": "Maternité",
++    "SOINS": "Soins",
++    "HOSPITALISATION": "Hospitalisation",
++    "AUTRE": "Autre",
++}
+diff -ruN a/app/core/security.py b/app/core/security.py
+--- a/app/core/security.py	2026-12-03 14:36:27.635101551 +0000
++++ b/app/core/security.py	2026-12-03 14:36:27.633958765 +0000
+@@ -122,6 +122,7 @@
+     ACCOUNTING_VIEW = "accounting.view"
+     REPORTS_FINANCIAL = "reports.financial"
+     REPORTS_STOCK = "reports.stock"
++    SERVICES_EDIT = "services.edit"
+ 
+ 
+ ROLE_LABELS = {
+diff -ruN a/app/core/sync_spec.py b/app/core/sync_spec.py
+--- a/app/core/sync_spec.py	2026-12-03 14:36:27.640985421 +0000
++++ b/app/core/sync_spec.py	2026-12-03 14:36:27.639940345 +0000
+@@ -13,10 +13,9 @@
+ 
+ from __future__ import annotations
+ 
+-# Tables synchronisées. L'ordre ci-dessous est celui des triggers de la migration 0005 : NE PAS
+-# le modifier (la migration appliquée ne doit pas changer). Pour l'ordre de dépendance des clés
+-# étrangères, voir SNAPSHOT_ORDER.
+-SYNC_TABLES: tuple[str, ...] = (
++# Tables de la migration 0005 (première version de la synchronisation). L'ordre ci-dessous est
++# celui de ses triggers : NE PAS le modifier (une migration appliquée ne doit pas changer).
++SYNC_TABLES_0005: tuple[str, ...] = (
+     "categories",
+     "suppliers",
+     "payment_methods",
+@@ -32,23 +31,47 @@
+     "audit_log",
+ )
+ 
++# Tables ajoutées ensuite (migration 0007) : leurs triggers sont dans la migration 0008.
++SYNC_TABLES_0008: tuple[str, ...] = ("services", "sale_service_lines")
++
++# Toutes les tables synchronisées.
++SYNC_TABLES: tuple[str, ...] = SYNC_TABLES_0005 + SYNC_TABLES_0008
++
+ # Ordre de dépendance des clés étrangères : un parent est toujours avant ses enfants.
+ # Utilisé pour l'envoi initial des données existantes et pour créer le schéma du serveur.
++SNAPSHOT_ORDER_0005: tuple[str, ...] = (
++    "users",
++    "categories",
++    "suppliers",
++    "payment_methods",
++    "products",
++    "cash_sessions",
++    "lots",
++    "sales",
++    "sale_lines",
++    "payments",
++    "invoices",
++    "stock_movements",
++    "audit_log",
++)
+ SNAPSHOT_ORDER: tuple[str, ...] = (
+     "users",
+     "categories",
+     "suppliers",
+     "payment_methods",
+     "products",
++    "services",
+     "cash_sessions",
+     "lots",
+     "sales",
+     "sale_lines",
++    "sale_service_lines",
+     "payments",
+     "invoices",
+     "stock_movements",
+     "audit_log",
+ )
++assert set(SNAPSHOT_ORDER_0005) == set(SYNC_TABLES_0005)
+ assert set(SNAPSHOT_ORDER) == set(SYNC_TABLES)
+ 
+ # Colonnes qui ne sont PAS envoyées (valeur dérivée ou propre au poste).
+@@ -61,7 +84,7 @@
+ # Tables dont les lignes ne sont jamais modifiées (triggers `*_no_update`) : on ne
+ # capture que les insertions.
+ APPEND_ONLY: frozenset[str] = frozenset(
+-    {"sale_lines", "payments", "stock_movements", "audit_log"}
++    {"sale_lines", "sale_service_lines", "payments", "stock_movements", "audit_log"}
+ )
+ 
+ # Tables dont la suppression est possible (aucun trigger `*_no_delete`) : on capture aussi
+diff -ruN a/app/core/sync_state.py b/app/core/sync_state.py
+--- a/app/core/sync_state.py	2026-12-03 14:36:27.646352362 +0000
++++ b/app/core/sync_state.py	2026-12-03 14:36:27.645179661 +0000
+@@ -111,7 +111,12 @@
+     L'application côté serveur est idempotente : renvoyer une ligne déjà connue est sans
+     effet."""
+     total = 0
++    existing = {
++        r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
++    }
+     for table in SNAPSHOT_ORDER:
++        if table not in existing:  # base pas encore migrée jusqu'aux dernières tables
++            continue
+         columns = synced_columns(
+             table, [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+         )
+diff -ruN a/app/migrations/0007_actes_et_produits_sans_lot.sql b/app/migrations/0007_actes_et_produits_sans_lot.sql
+--- a/app/migrations/0007_actes_et_produits_sans_lot.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/app/migrations/0007_actes_et_produits_sans_lot.sql	2026-12-03 14:36:27.658074712 +0000
+@@ -0,0 +1,71 @@
++-- Migration 0007 : catalogue d'actes, lignes d'actes sur les ventes, produits sans lot.
++--
++-- * products.suivi_lot : 1 = produit suivi par lot et péremption (comportement historique),
++--   0 = produit compté en quantité simple (ex. carnets). Pour ceux-là, l'application crée
++--   automatiquement un lot interne à chaque réception : stock, ventes et synchronisation
++--   fonctionnent comme avant, sans numéro de lot ni date de péremption visibles.
++-- * services : catalogue d'actes (consultation, examens, accouchement...). Pas de stock.
++-- * sale_service_lines : lignes d'actes d'une vente. Une vente peut mêler produits (sale_lines)
++--   et actes ; paiements, crédit, caisse, annulation et facture restent ceux de la vente.
++-- * permission services.edit : gérer le catalogue (administrateur).
++
++ALTER TABLE products
++    ADD COLUMN suivi_lot INTEGER NOT NULL DEFAULT 1 CHECK (suivi_lot IN (0, 1));
++
++CREATE TABLE services (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    libelle TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(libelle) BETWEEN 2 AND 120),
++    departement TEXT NOT NULL CHECK (length(departement) BETWEEN 1 AND 30),
++    prix INTEGER NOT NULL CHECK (prix > 0),
++    prix_modifiable INTEGER NOT NULL DEFAULT 0 CHECK (prix_modifiable IN (0, 1)),
++    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
++    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
++    created_by INTEGER REFERENCES users (id),
++    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
++);
++
++CREATE INDEX idx_services_departement ON services (departement);
++
++CREATE TRIGGER services_no_delete
++BEFORE DELETE ON services
++BEGIN
++    SELECT RAISE(ABORT, 'Un acte ne peut pas être supprimé, désactivez-le');
++END;
++
++CREATE TABLE sale_service_lines (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    sale_id INTEGER NOT NULL REFERENCES sales (id),
++    service_id INTEGER NOT NULL REFERENCES services (id),
++    libelle TEXT NOT NULL,
++    departement TEXT NOT NULL,
++    quantite INTEGER NOT NULL CHECK (quantite > 0),
++    prix_unitaire INTEGER NOT NULL CHECK (prix_unitaire > 0),
++    remise INTEGER NOT NULL DEFAULT 0 CHECK (remise >= 0),
++    montant_ligne INTEGER NOT NULL CHECK (montant_ligne >= 0),
++    CHECK (remise <= quantite * prix_unitaire),
++    CHECK (montant_ligne = quantite * prix_unitaire - remise)
++);
++
++CREATE INDEX idx_sale_service_lines_sale ON sale_service_lines (sale_id);
++CREATE INDEX idx_sale_service_lines_service ON sale_service_lines (service_id);
++
++CREATE TRIGGER sale_service_lines_no_update
++BEFORE UPDATE ON sale_service_lines
++BEGIN
++    SELECT RAISE(ABORT, 'Une ligne de vente ne peut pas être modifiée');
++END;
++
++CREATE TRIGGER sale_service_lines_no_delete
++BEFORE DELETE ON sale_service_lines
++BEGIN
++    SELECT RAISE(ABORT, 'Une ligne de vente ne peut pas être supprimée');
++END;
++
++INSERT INTO permissions (code, libelle)
++VALUES ('services.edit', 'Gérer le catalogue des actes');
++
++INSERT INTO role_permissions (role_id, permission_id)
++SELECT r.id, p.id
++FROM roles r
++    JOIN permissions p ON p.code = 'services.edit'
++WHERE r.code = 'ADMIN';
+diff -ruN a/app/migrations/0008_sync_actes.sql b/app/migrations/0008_sync_actes.sql
+--- a/app/migrations/0008_sync_actes.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/app/migrations/0008_sync_actes.sql	2026-12-03 14:36:27.661460080 +0000
+@@ -0,0 +1,146 @@
++-- Migration 0008 : synchronisation des actes et des produits sans lot.
++-- FICHIER GÉNÉRÉ par `python -m tools.gen_sync_sql` : ne pas modifier à la main.
++--
++-- * `products` a gagné la colonne `suivi_lot` (migration 0007) : ses triggers de capture sont
++--   recréés pour l'inclure dans ce qui est envoyé.
++-- * `services` et `sale_service_lines` rejoignent la synchronisation.
++
++DROP TRIGGER sync_products_ai;
++DROP TRIGGER sync_products_au;
++
++
++-- products
++CREATE TRIGGER sync_products_ai AFTER INSERT ON products
++WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_state WHERE id = 1)
++BEGIN
++    INSERT INTO sync_outbox (table_name, row_id, op, payload)
++    VALUES ('products', NEW.id, 'I', json_object(
++            'id', NEW.id,
++            'code', NEW.code,
++            'code_barres', NEW.code_barres,
++            'nom_commercial', NEW.nom_commercial,
++            'description', NEW.description,
++            'categorie_id', NEW.categorie_id,
++            'forme', NEW.forme,
++            'dosage', NEW.dosage,
++            'unite_vente', NEW.unite_vente,
++            'sous_unite', NEW.sous_unite,
++            'sous_unites_par_unite', NEW.sous_unites_par_unite,
++            'prix_vente', NEW.prix_vente,
++            'prix_vente_sous_unite', NEW.prix_vente_sous_unite,
++            'seuil_minimal', NEW.seuil_minimal,
++            'statut', NEW.statut,
++            'created_at', NEW.created_at,
++            'created_by', NEW.created_by,
++            'updated_at', NEW.updated_at,
++            'suivi_lot', NEW.suivi_lot
++        ));
++END;
++
++CREATE TRIGGER sync_products_au AFTER UPDATE OF code, code_barres, nom_commercial, description, categorie_id, forme, dosage, unite_vente, sous_unite, sous_unites_par_unite, prix_vente, prix_vente_sous_unite, seuil_minimal, statut, created_at, created_by, updated_at, suivi_lot ON products
++WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_state WHERE id = 1) AND (
++      NEW.code IS NOT OLD.code OR
++      NEW.code_barres IS NOT OLD.code_barres OR
++      NEW.nom_commercial IS NOT OLD.nom_commercial OR
++      NEW.description IS NOT OLD.description OR
++      NEW.categorie_id IS NOT OLD.categorie_id OR
++      NEW.forme IS NOT OLD.forme OR
++      NEW.dosage IS NOT OLD.dosage OR
++      NEW.unite_vente IS NOT OLD.unite_vente OR
++      NEW.sous_unite IS NOT OLD.sous_unite OR
++      NEW.sous_unites_par_unite IS NOT OLD.sous_unites_par_unite OR
++      NEW.prix_vente IS NOT OLD.prix_vente OR
++      NEW.prix_vente_sous_unite IS NOT OLD.prix_vente_sous_unite OR
++      NEW.seuil_minimal IS NOT OLD.seuil_minimal OR
++      NEW.statut IS NOT OLD.statut OR
++      NEW.created_at IS NOT OLD.created_at OR
++      NEW.created_by IS NOT OLD.created_by OR
++      NEW.updated_at IS NOT OLD.updated_at OR
++      NEW.suivi_lot IS NOT OLD.suivi_lot
++)
++BEGIN
++    INSERT INTO sync_outbox (table_name, row_id, op, payload)
++    VALUES ('products', NEW.id, 'U', json_object(
++            'id', NEW.id,
++            'code', NEW.code,
++            'code_barres', NEW.code_barres,
++            'nom_commercial', NEW.nom_commercial,
++            'description', NEW.description,
++            'categorie_id', NEW.categorie_id,
++            'forme', NEW.forme,
++            'dosage', NEW.dosage,
++            'unite_vente', NEW.unite_vente,
++            'sous_unite', NEW.sous_unite,
++            'sous_unites_par_unite', NEW.sous_unites_par_unite,
++            'prix_vente', NEW.prix_vente,
++            'prix_vente_sous_unite', NEW.prix_vente_sous_unite,
++            'seuil_minimal', NEW.seuil_minimal,
++            'statut', NEW.statut,
++            'created_at', NEW.created_at,
++            'created_by', NEW.created_by,
++            'updated_at', NEW.updated_at,
++            'suivi_lot', NEW.suivi_lot
++        ));
++END;
++
++-- services
++CREATE TRIGGER sync_services_ai AFTER INSERT ON services
++WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_state WHERE id = 1)
++BEGIN
++    INSERT INTO sync_outbox (table_name, row_id, op, payload)
++    VALUES ('services', NEW.id, 'I', json_object(
++            'id', NEW.id,
++            'libelle', NEW.libelle,
++            'departement', NEW.departement,
++            'prix', NEW.prix,
++            'prix_modifiable', NEW.prix_modifiable,
++            'is_active', NEW.is_active,
++            'created_at', NEW.created_at,
++            'created_by', NEW.created_by,
++            'updated_at', NEW.updated_at
++        ));
++END;
++
++CREATE TRIGGER sync_services_au AFTER UPDATE OF libelle, departement, prix, prix_modifiable, is_active, created_at, created_by, updated_at ON services
++WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_state WHERE id = 1) AND (
++      NEW.libelle IS NOT OLD.libelle OR
++      NEW.departement IS NOT OLD.departement OR
++      NEW.prix IS NOT OLD.prix OR
++      NEW.prix_modifiable IS NOT OLD.prix_modifiable OR
++      NEW.is_active IS NOT OLD.is_active OR
++      NEW.created_at IS NOT OLD.created_at OR
++      NEW.created_by IS NOT OLD.created_by OR
++      NEW.updated_at IS NOT OLD.updated_at
++)
++BEGIN
++    INSERT INTO sync_outbox (table_name, row_id, op, payload)
++    VALUES ('services', NEW.id, 'U', json_object(
++            'id', NEW.id,
++            'libelle', NEW.libelle,
++            'departement', NEW.departement,
++            'prix', NEW.prix,
++            'prix_modifiable', NEW.prix_modifiable,
++            'is_active', NEW.is_active,
++            'created_at', NEW.created_at,
++            'created_by', NEW.created_by,
++            'updated_at', NEW.updated_at
++        ));
++END;
++
++-- sale_service_lines
++CREATE TRIGGER sync_sale_service_lines_ai AFTER INSERT ON sale_service_lines
++WHEN (SELECT enabled = 1 AND applying = 0 FROM sync_state WHERE id = 1)
++BEGIN
++    INSERT INTO sync_outbox (table_name, row_id, op, payload)
++    VALUES ('sale_service_lines', NEW.id, 'I', json_object(
++            'id', NEW.id,
++            'sale_id', NEW.sale_id,
++            'service_id', NEW.service_id,
++            'libelle', NEW.libelle,
++            'departement', NEW.departement,
++            'quantite', NEW.quantite,
++            'prix_unitaire', NEW.prix_unitaire,
++            'remise', NEW.remise,
++            'montant_ligne', NEW.montant_ligne
++        ));
++END;
+diff -ruN a/app/models.py b/app/models.py
+--- a/app/models.py	2026-12-03 14:36:27.666489045 +0000
++++ b/app/models.py	2026-12-03 14:36:27.665406598 +0000
+@@ -89,6 +89,8 @@
+     prix_vente_sous_unite: int | None
+     seuil_minimal: int             # en unité de base
+     statut: str
++    # False : produit compté en quantité simple (carnets...), sans numéro de lot ni péremption.
++    suivi_lot: bool = True
+ 
+     @property
+     def is_active(self) -> bool:
+@@ -104,7 +106,7 @@
+ 
+     # --- accès typés aux énumérations ----------------------------------------
+     @property
+-    def forme_enum(self) -> "Forme | None":
++    def forme_enum(self) -> Forme | None:
+         """Forme typée (`Forme`), ou `None` si aucune forme renseignée.
+ 
+         Lève `ValueError` si la valeur stockée sort de l'énumération (cas
+@@ -114,13 +116,13 @@
+         return Forme(self.forme) if self.forme else None
+ 
+     @property
+-    def unite_vente_enum(self) -> "UniteVente":
++    def unite_vente_enum(self) -> UniteVente:
+         """Unité de vente typée. Lève `ValueError` si la valeur stockée est invalide."""
+         from app.core.enums import UniteVente
+         return UniteVente(self.unite_vente)
+ 
+     @property
+-    def sous_unite_enum(self) -> "SousUnite | None":
++    def sous_unite_enum(self) -> SousUnite | None:
+         """Sous-unité typée, ou `None` si vide ou saisie hors énumération (texte libre)."""
+         from app.core.enums import SousUnite
+         if not self.sous_unite:
+@@ -186,6 +188,7 @@
+     prix_achat_total: int          # prix d'achat total du lot (entier)
+     statut: str
+     etat: str = ""                 # calculé par le service (voir LOT_ETATS)
++    product_suivi_lot: bool = True  # False : lot interne d'un produit sans lot (carnets...)
+ 
+     @property
+     def prix_achat_unitaire(self) -> float:
+@@ -334,6 +337,7 @@
+     remise: int
+     montant_ligne: int
+     date_peremption: str | None = None
++    suivi_lot: bool = True  # False : pas de numéro de lot ni de péremption à afficher
+ 
+ 
+ @dataclass(frozen=True)
+@@ -361,4 +365,38 @@
+     emise_par: int
+     client_nom: str | None
+     client_telephone: str | None
+-    chemin_pdf: str | None
+\ No newline at end of file
++    chemin_pdf: str | None
++
++
++@dataclass(frozen=True)
++class Service:
++    """Acte du catalogue (consultation, examen, accouchement...). Aucun stock."""
++
++    id: int
++    libelle: str
++    departement: str
++    prix: int
++    prix_modifiable: bool
++    is_active: bool
++
++    @property
++    def departement_label(self) -> str:
++        from app.core.enums import DEPARTEMENT_LABELS
++
++        return DEPARTEMENT_LABELS.get(self.departement, self.departement)
++
++
++@dataclass(frozen=True)
++class SaleServiceLine:
++    """Ligne d'acte d'une vente. Libellé et département sont figés au moment de la vente :
++    renommer ou déplacer un acte ne modifie pas les factures déjà émises."""
++
++    id: int
++    sale_id: int
++    service_id: int
++    libelle: str
++    departement: str
++    quantite: int
++    prix_unitaire: int
++    remise: int
++    montant_ligne: int
+diff -ruN a/app/repositories.py b/app/repositories.py
+--- a/app/repositories.py	2026-12-03 14:36:27.671877424 +0000
++++ b/app/repositories.py	2026-12-03 14:36:27.670511835 +0000
+@@ -9,8 +9,23 @@
+ 
+ from app.core.sync_spec import SERIES_TAGS
+ from app.core.sync_state import insert_row
+-from app.models import (CashSession, Invoice, Lot, Payment, PaymentMethod, Product, Role, Sale,
+-    SaleLine, StockMovement, Supplier, SupplierMovement, User)
++from app.models import (
++    CashSession,
++    Invoice,
++    Lot,
++    Payment,
++    PaymentMethod,
++    Product,
++    Role,
++    Sale,
++    SaleLine,
++    SaleServiceLine,
++    Service,
++    StockMovement,
++    Supplier,
++    SupplierMovement,
++    User,
++)
+ 
+ 
+ class AuditRepository:
+@@ -250,6 +265,7 @@
+             prix_vente_sous_unite=row["prix_vente_sous_unite"],
+             seuil_minimal=row["seuil_minimal"],
+             statut=row["statut"],
++            suivi_lot=bool(row["suivi_lot"]),
+         )
+ 
+     def list(self, search: str = "", statut: str | None = None) -> list[Product]:
+@@ -284,6 +300,12 @@
+         ).fetchone()
+         return self._to_product(row) if row else None
+ 
++    def has_lots(self, product_id: int) -> bool:
++        row = self._conn.execute(
++            "SELECT 1 FROM lots WHERE product_id = ? LIMIT 1", (product_id,)
++        ).fetchone()
++        return row is not None
++
+     def insert(self, values: dict[str, Any], created_by: int) -> int:
+         data = {**values, "created_by": created_by}
+         return insert_row(self._conn, "products", data)
+@@ -392,7 +414,8 @@
+ _LOT_SELECT = (
+     "SELECT l.*, p.code AS product_code, p.nom_commercial AS product_nom, "
+     "p.unite_vente AS product_unite_vente, p.sous_unite AS product_sous_unite, "
+-    "p.sous_unites_par_unite AS product_par_unite, s.nom AS supplier_nom "
++    "p.sous_unites_par_unite AS product_par_unite, p.suivi_lot AS product_suivi_lot, "
++    "s.nom AS supplier_nom "
+     "FROM lots l JOIN products p ON p.id = l.product_id JOIN suppliers s ON s.id = l.supplier_id"
+ )
+ 
+@@ -421,6 +444,7 @@
+             quantite_disponible=row["quantite_disponible"],
+             prix_achat_total=row["prix_achat_total"],
+             statut=row["statut"],
++            product_suivi_lot=bool(row["product_suivi_lot"]),
+         )
+ 
+     def list(
+@@ -789,6 +813,7 @@
+     "p.nom_commercial AS product_nom, "
+     "l.numero_lot AS numero_lot, "
+     "l.date_peremption AS date_peremption, "
++    "p.suivi_lot AS suivi_lot, "
+     "CASE sl.conditionnement WHEN 'SOUS_UNITE' "
+     "THEN p.sous_unite ELSE p.unite_vente END AS unite "
+     "FROM sale_lines sl "
+@@ -853,6 +878,21 @@
+             remise=row["remise"],
+             montant_ligne=row["montant_ligne"],
+             date_peremption=row["date_peremption"],
++            suivi_lot=bool(row["suivi_lot"]),
++        )
++
++    @staticmethod
++    def _to_service_line(row: sqlite3.Row) -> SaleServiceLine:
++        return SaleServiceLine(
++            id=row["id"],
++            sale_id=row["sale_id"],
++            service_id=row["service_id"],
++            libelle=row["libelle"],
++            departement=row["departement"],
++            quantite=row["quantite"],
++            prix_unitaire=row["prix_unitaire"],
++            remise=row["remise"],
++            montant_ligne=row["montant_ligne"],
+         )
+ 
+     @staticmethod
+@@ -926,6 +966,17 @@
+         )
+         return [self._to_line(r) for r in rows.fetchall()]
+ 
++    # --- lignes d'actes ------------------------------------------------------------
++
++    def insert_service_line(self, values: dict[str, Any]) -> int:
++        return insert_row(self._conn, "sale_service_lines", values)
++
++    def service_lines(self, sale_id: int) -> list[SaleServiceLine]:
++        rows = self._conn.execute(
++            "SELECT * FROM sale_service_lines WHERE sale_id = ? ORDER BY id", (sale_id,)
++        ).fetchall()
++        return [self._to_service_line(r) for r in rows]
++
+     def mark_cancelled(
+         self,
+         sale_id: int,
+@@ -1014,6 +1065,59 @@
+         )
+ 
+ 
++class ServiceRepository:
++    """Catalogue d'actes."""
++
++    def __init__(self, conn: sqlite3.Connection) -> None:
++        self._conn = conn
++
++    @staticmethod
++    def _to_service(row: sqlite3.Row) -> Service:
++        return Service(
++            id=row["id"],
++            libelle=row["libelle"],
++            departement=row["departement"],
++            prix=row["prix"],
++            prix_modifiable=bool(row["prix_modifiable"]),
++            is_active=bool(row["is_active"]),
++        )
++
++    def list(self, search: str = "", only_active: bool = False) -> list[Service]:
++        clauses: list[str] = []
++        params: list[Any] = []
++        if search.strip():
++            clauses.append("(libelle LIKE ? ESCAPE '\\' OR departement LIKE ? ESCAPE '\\')")
++            params.extend([_like(search)] * 2)
++        if only_active:
++            clauses.append("is_active = 1")
++        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
++        rows = self._conn.execute(
++            f"SELECT * FROM services{where} ORDER BY departement, libelle COLLATE NOCASE", params
++        ).fetchall()
++        return [self._to_service(r) for r in rows]
++
++    def get(self, service_id: int) -> Service | None:
++        row = self._conn.execute("SELECT * FROM services WHERE id = ?", (service_id,)).fetchone()
++        return self._to_service(row) if row else None
++
++    def get_by_libelle(self, libelle: str) -> Service | None:
++        row = self._conn.execute(
++            "SELECT * FROM services WHERE libelle = ? COLLATE NOCASE", (libelle,)
++        ).fetchone()
++        return self._to_service(row) if row else None
++
++    def insert(self, values: dict[str, Any], created_by: int) -> int:
++        return insert_row(self._conn, "services", {**values, "created_by": created_by})
++
++    def update(self, service_id: int, values: dict[str, Any]) -> None:
++        assignments = ", ".join(f"{column} = ?" for column in values)
++        self._conn.execute(
++            f"UPDATE services SET {assignments}, "
++            "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?",
++            (*values.values(), service_id),
++        )
++
++
+ class StatsRepository:
+     """Indicateurs du tableau de bord (lecture seule)."""
+ 
+diff -ruN a/app/services/actes.py b/app/services/actes.py
+--- a/app/services/actes.py	1970-01-01 00:00:00.000000000 +0000
++++ b/app/services/actes.py	2026-12-03 14:36:27.676006286 +0000
+@@ -0,0 +1,155 @@
++"""Catalogue d'actes : consultations, examens, accouchements, soins...
++
++Un acte n'a ni stock ni lot. Il se facture dans une vente (voir SaleService) avec les mêmes
++paiements, la même caisse et la même facture que les produits. Libellé, département et prix
++sont recopiés sur la ligne de vente au moment de la facturation : modifier le catalogue ne
++change jamais une facture déjà émise.
++"""
++
++from __future__ import annotations
++
++import sqlite3
++import unicodedata
++from dataclasses import dataclass
++
++from app.core.database import transaction
++from app.core.enums import Departement
++from app.core.errors import BusinessRuleError, ValidationError
++from app.core.security import Permission, UserContext
++from app.models import Service
++from app.repositories import AuditRepository, ServiceRepository
++
++MAX_PRICE = 100_000_000
++
++
++@dataclass(frozen=True)
++class ServiceInput:
++    libelle: str
++    departement: Departement | str = Departement.CONSULTATION
++    prix: int = 0
++    # True : le prix peut être saisi à la facturation (forfaits, soins de montant variable).
++    prix_modifiable: bool = False
++
++
++def _key(label: str) -> str:
++    """Forme de comparaison d'un libellé : sans casse ni accents (« Échographie » = « echographie »).
++    La contrainte UNIQUE de SQLite ne couvre que les majuscules ASCII."""
++    decomposed = unicodedata.normalize("NFKD", label)
++    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
++
++
++def _clean(data: ServiceInput) -> dict[str, object]:
++    libelle = " ".join(data.libelle.split())
++    if not libelle:
++        raise ValidationError("Le champ « Libellé » est obligatoire.")
++    if not 2 <= len(libelle) <= 120:
++        raise ValidationError("Le libellé doit contenir de 2 à 120 caractères.")
++
++    try:
++        departement = Departement(str(data.departement).upper()).value
++    except ValueError:
++        raise ValidationError("Département invalide.") from None
++
++    if not isinstance(data.prix, int) or isinstance(data.prix, bool):
++        raise ValidationError("Le prix doit être un nombre entier (FCFA).")
++    if not 1 <= data.prix <= MAX_PRICE:
++        raise ValidationError("Le prix doit être supérieur à 0.")
++
++    return {
++        "libelle": libelle,
++        "departement": departement,
++        "prix": data.prix,
++        "prix_modifiable": int(bool(data.prix_modifiable)),
++    }
++
++
++class ServiceCatalog:
++    def __init__(self, conn: sqlite3.Connection) -> None:
++        self._conn = conn
++        self._services = ServiceRepository(conn)
++        self._audit = AuditRepository(conn)
++
++    # --- lecture -------------------------------------------------------------------
++    def list_services(
++        self, ctx: UserContext, search: str = "", only_active: bool = False
++    ) -> list[Service]:
++        """Catalogue complet (gestion)."""
++        ctx.require(Permission.SERVICES_EDIT)
++        return self._services.list(search, only_active)
++
++    def list_for_billing(self, ctx: UserContext, search: str = "") -> list[Service]:
++        """Actes proposés à la caisse : actifs uniquement, pour qui peut vendre."""
++        ctx.require(Permission.SALES_CREATE)
++        return self._services.list(search, only_active=True)
++
++    def get_service(self, ctx: UserContext, service_id: int) -> Service:
++        ctx.require(Permission.SERVICES_EDIT)
++        return self._require(service_id)
++
++    # --- écriture ------------------------------------------------------------------
++    def create_service(self, ctx: UserContext, data: ServiceInput) -> Service:
++        ctx.require(Permission.SERVICES_EDIT)
++        values = _clean(data)
++        with transaction(self._conn):
++            self._ensure_label_free(str(values["libelle"]), service_id=None)
++            service_id = self._services.insert(values, ctx.user_id)
++            self._audit.add(
++                user_id=ctx.user_id,
++                action="SERVICE_CREATED",
++                entity_type="service",
++                entity_id=service_id,
++                details={
++                    "libelle": values["libelle"],
++                    "departement": values["departement"],
++                    "prix": values["prix"],
++                },
++            )
++            return self._require(service_id)
++
++    def update_service(self, ctx: UserContext, service_id: int, data: ServiceInput) -> Service:
++        ctx.require(Permission.SERVICES_EDIT)
++        values = _clean(data)
++        with transaction(self._conn):
++            old = self._require(service_id)
++            self._ensure_label_free(str(values["libelle"]), service_id=service_id)
++            self._services.update(service_id, values)
++            details: dict[str, object] = {"libelle": values["libelle"]}
++            if old.prix != values["prix"]:
++                details["prix"] = [old.prix, values["prix"]]
++            if old.departement != values["departement"]:
++                details["departement"] = [old.departement, values["departement"]]
++            self._audit.add(
++                user_id=ctx.user_id,
++                action="SERVICE_UPDATED",
++                entity_type="service",
++                entity_id=service_id,
++                details=details,
++            )
++            return self._require(service_id)
++
++    def set_active(self, ctx: UserContext, service_id: int, active: bool) -> Service:
++        """Un acte n'est jamais supprimé (il apparaît sur des factures) : on le désactive."""
++        ctx.require(Permission.SERVICES_EDIT)
++        with transaction(self._conn):
++            self._require(service_id)
++            self._services.update(service_id, {"is_active": int(active)})
++            self._audit.add(
++                user_id=ctx.user_id,
++                action="SERVICE_ACTIVATED" if active else "SERVICE_DEACTIVATED",
++                entity_type="service",
++                entity_id=service_id,
++            )
++            return self._require(service_id)
++
++    # --- interne -------------------------------------------------------------------
++    def _require(self, service_id: int) -> Service:
++        service = self._services.get(service_id)
++        if service is None:
++            raise BusinessRuleError("Acte introuvable.")
++        return service
++
++    def _ensure_label_free(self, libelle: str, service_id: int | None) -> None:
++        wanted = _key(libelle)
++        for other in self._services.list():
++            if other.id != service_id and _key(other.libelle) == wanted:
++                raise BusinessRuleError(f"L'acte « {other.libelle} » existe déjà.")
+diff -ruN a/app/services/invoices.py b/app/services/invoices.py
+--- a/app/services/invoices.py	2026-12-03 14:36:27.685592360 +0000
++++ b/app/services/invoices.py	2026-12-03 14:36:27.684563156 +0000
+@@ -92,6 +92,7 @@
+             emise_le=invoice.emise_le,
+             sale=sale,
+             lines=self._sales.lines(sale_id),
++            service_lines=self._sales.service_lines(sale_id),
+             payments=self._sales.payments(sale_id),
+             client_nom=invoice.client_nom,
+             client_telephone=invoice.client_telephone,
+@@ -119,6 +120,7 @@
+             pharmacie=self._pharmacie(),
+             sale=sale,
+             lines=self._sales.lines(sale_id),
++            service_lines=self._sales.service_lines(sale_id),
+             payments=self._sales.payments(sale_id),
+             taxe_libelle=self._settings.get("taxe_libelle", "TVA"),
+             monnaie=monnaie,
+diff -ruN a/app/services/lots.py b/app/services/lots.py
+--- a/app/services/lots.py	2026-12-03 14:36:27.690873901 +0000
++++ b/app/services/lots.py	2026-12-03 14:36:27.689565007 +0000
+@@ -8,6 +8,7 @@
+ from __future__ import annotations
+ 
+ import dataclasses
++import secrets
+ import sqlite3
+ from collections.abc import Callable
+ from datetime import date, datetime, timedelta
+@@ -16,7 +17,7 @@
+ from app.core.errors import BusinessRuleError, ValidationError
+ from app.core.security import Permission, UserContext
+ from app.core.utils import local_today, now_utc, parse_date
+-from app.models import Lot, StockMovement,SupplierMovement
++from app.models import Lot, StockMovement, SupplierMovement
+ from app.repositories import (
+     AuditRepository,
+     LotRepository,
+@@ -44,6 +45,10 @@
+     return "OK"
+ 
+ 
++# Péremption conventionnelle des lots internes (produits sans lot) : ils ne périment jamais.
++NO_EXPIRY = "9999-12-31"
++
++
+ class LotService:
+     def __init__(self, conn: sqlite3.Connection, clock: Callable[[], datetime] = now_utc) -> None:
+         self._conn = conn
+@@ -136,6 +141,15 @@
+             motif=motif,
+         )
+ 
++    def _auto_lot_number(self, product_id: int) -> str:
++        """Numéro interne d'un lot de produit sans lot (horodaté + suffixe aléatoire : unique
++        même si deux postes reçoivent le même produit au même instant)."""
++        stamp = self._clock().strftime("%Y%m%d-%H%M%S")
++        while True:
++            number = f"R-{stamp}-{secrets.token_hex(2).upper()}"
++            if self._lots.get_by_product_and_number(product_id, number) is None:
++                return number
++
+     def receive_internal(
+         self,
+         user_id: int,
+@@ -165,6 +179,12 @@
+         un lot existant, le total du lot est cumulé."""
+         if movement_type not in ENTRY_TYPES:
+             raise ValidationError("Type de mouvement d'entrée invalide.")
++        simple = self._products.get(product_id)
++        if simple is not None and not simple.suivi_lot and not allow_existing:
++            # Produit sans lot : chaque réception crée un lot INTERNE (jamais montré), sans péremption.
++            numero_lot = self._auto_lot_number(product_id)
++            date_peremption = NO_EXPIRY
++            date_fabrication = ""
+         numero = " ".join(numero_lot.split())
+         if not numero or len(numero) > 50:
+             raise ValidationError("Le numéro de lot est obligatoire (50 caractères max).")
+diff -ruN a/app/services/pdf.py b/app/services/pdf.py
+--- a/app/services/pdf.py	2026-12-03 14:36:27.696054844 +0000
++++ b/app/services/pdf.py	2026-12-03 14:36:27.695043198 +0000
+@@ -15,13 +15,14 @@
+ from reportlab.lib.pagesizes import A4
+ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+ from reportlab.lib.units import mm
++from reportlab.pdfbase.pdfmetrics import stringWidth
+ from reportlab.pdfgen import canvas
+ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+-from reportlab.pdfbase.pdfmetrics import stringWidth
+ 
++from app.core.enums import DEPARTEMENT_LABELS
+ from app.core.utils import format_date, format_fcfa, format_local
+ from app.core.watermark import draw_watermark, watermark_callbacks
+-from app.models import Payment, Sale, SaleLine
++from app.models import Payment, Sale, SaleLine, SaleServiceLine
+ 
+ BLUE = colors.HexColor("#2B7FC2")
+ BLUE_SOFT = colors.HexColor("#D6EAF8")
+@@ -62,6 +63,7 @@
+     client_telephone: str | None,
+     taxe_libelle: str,
+     logo_path: Path | None = None,
++    service_lines: list[SaleServiceLine] | None = None,
+ ) -> Path:
+     path.parent.mkdir(parents=True, exist_ok=True)
+ 
+@@ -133,13 +135,23 @@
+         ]
+ 
+     data = [[
+-        "Désignation", "Lot", "Qté", "Prix unit.", "Remise", "Montant"
++        "Désignation", "Lot / Dép.", "Qté", "Prix unit.", "Remise", "Montant"
+     ]]
+ 
++    for acte in service_lines or []:
++        data.append([
++            Paragraph(escape(acte.libelle), normal),
++            DEPARTEMENT_LABELS.get(acte.departement, acte.departement),
++            str(acte.quantite),
++            format_fcfa(acte.prix_unitaire),
++            format_fcfa(acte.remise) if acte.remise else "",
++            format_fcfa(acte.montant_ligne),
++        ])
++
+     for line in lines:
+         data.append([
+             Paragraph(escape(line.product_nom), normal),
+-            line.numero_lot,
++            line.numero_lot if line.suivi_lot else "",
+             f"{line.quantite} {line.unite}",
+             format_fcfa(line.prix_unitaire),
+             format_fcfa(line.remise) if line.remise else "",
+@@ -243,6 +255,7 @@
+     taxe_libelle: str,
+     monnaie: int = 0,
+     logo_path: Path | None = None,
++    service_lines: list[SaleServiceLine] | None = None,
+ ) -> Path:
+     """Reçu simplifié (preuve de paiement) au format ticket 80 mm."""
+     path.parent.mkdir(parents=True, exist_ok=True)
+@@ -250,8 +263,12 @@
+     width = 80 * mm
+     row = 4.6 * mm
+ 
++    # Produit suivi par lot : 3 rangées (nom, lot, quantité) ; sans lot ou acte : 2 rangées.
+     n_rows = (
+-        12 + 3 * len(lines) + len(payments)
++        12
++        + sum(3 if line.suivi_lot else 2 for line in lines)
++        + 2 * len(service_lines or [])
++        + len(payments)
+         + (1 if sale.remise_globale else 0)
+     )
+     n_rows += 1 if sale.taux_taxe_bp else 0
+@@ -313,26 +330,37 @@
+ 
+     rule()
+ 
++    for acte in service_lines or []:
++        pdf.setFont("Helvetica", 8)
++        pdf.drawString(margin, y, acte.libelle[:40])
++        y -= row
++        left_right(
++            f"  {acte.quantite} x {format_fcfa(acte.prix_unitaire)}",
++            format_fcfa(acte.montant_ligne),
++            size=8,
++        )
++
+     for line in lines:
+         pdf.setFont("Helvetica", 8)
+         pdf.drawString(margin, y, line.product_nom[:40])
+         y -= row
+ 
+-        # --- Traçabilité : lot vendu + péremption ---------------------------------
+-        lot_font, lot_size = "Helvetica-Bold", 7.5
+-        peremption = f"exp. {format_date(line.date_peremption)}" if line.date_peremption else ""
+-        room = width - 2 * margin - (stringWidth(peremption, lot_font, lot_size) + 6 if peremption else 0)
+-        lot_text = f"  Lot {line.numero_lot}"
+-        if stringWidth(lot_text, lot_font, lot_size) > room:
+-            while lot_text and stringWidth(lot_text + "...", lot_font, lot_size) > room:
+-                lot_text = lot_text[:-1]
+-            lot_text += "..."
+-        pdf.setFont(lot_font, lot_size)
+-        pdf.drawString(margin, y, lot_text)
+-        if peremption:
+-            pdf.drawRightString(width - margin, y, peremption)
+-        y -= row
+-        # --------------------------------------------------------------------------
++        if line.suivi_lot:
++            # --- Traçabilité : lot vendu + péremption (jamais pour un produit sans lot) ---
++            lot_font, lot_size = "Helvetica-Bold", 7.5
++            peremption = f"exp. {format_date(line.date_peremption)}" if line.date_peremption else ""
++            room = width - 2 * margin - (stringWidth(peremption, lot_font, lot_size) + 6 if peremption else 0)
++            lot_text = f"  Lot {line.numero_lot}"
++            if stringWidth(lot_text, lot_font, lot_size) > room:
++                while lot_text and stringWidth(lot_text + "...", lot_font, lot_size) > room:
++                    lot_text = lot_text[:-1]
++                lot_text += "..."
++            pdf.setFont(lot_font, lot_size)
++            pdf.drawString(margin, y, lot_text)
++            if peremption:
++                pdf.drawRightString(width - margin, y, peremption)
++            y -= row
++            # ------------------------------------------------------------------------------
+ 
+         left_right(
+             f"  {line.quantite} {line.unite} x {format_fcfa(line.prix_unitaire)}",
+diff -ruN a/app/services/products.py b/app/services/products.py
+--- a/app/services/products.py	2026-12-03 14:36:27.701296617 +0000
++++ b/app/services/products.py	2026-12-03 14:36:27.700045203 +0000
+@@ -8,11 +8,11 @@
+ from typing import Any
+ 
+ from app.core.database import transaction
++from app.core.enums import Forme, SousUnite, UniteVente  # ← nouveau
+ from app.core.errors import BusinessRuleError, ValidationError
+ from app.core.security import Permission, UserContext
+ from app.models import Product
+ from app.repositories import AuditRepository, ProductRepository, ReferenceRepository
+-from app.core.enums import Forme, UniteVente,SousUnite   # ← nouveau
+ 
+ MAX_AMOUNT = 100_000_000
+ _BARCODE = re.compile(r"^[0-9A-Za-z-]{4,32}$")
+@@ -37,6 +37,8 @@
+     prix_vente: int = 0
+     prix_vente_sous_unite: int = 0
+     seuil_minimal: int = 0  # en unité de base
++    # False : produit compté en quantité simple (carnets...), sans numéro de lot ni péremption.
++    suivi_lot: bool = True
+ 
+ 
+ 
+@@ -88,7 +90,8 @@
+         "prix_vente_sous_unite": prix_sous_unite,
+         "seuil_minimal": _amount(data.seuil_minimal, "Seuil minimal"),
+         "unite_vente": data.unite_vente.value,           # ← plus de _text
+-        "forme": forme_value, 
++        "forme": forme_value,
++        "suivi_lot": int(bool(data.suivi_lot)),
+     }
+ 
+ 
+@@ -164,6 +167,11 @@
+         with transaction(self._conn):
+             old = self._require(product_id)
+             self._ensure_barcode_free(values["code_barres"], product_id=product_id)
++            if values["suivi_lot"] != int(old.suivi_lot) and self._products.has_lots(product_id):
++                raise BusinessRuleError(
++                    "Le mode de suivi (par lot ou en quantité simple) ne peut plus changer : "
++                    "ce produit a déjà du stock enregistré."
++                )
+             # Le code produit est attribué à la création et ne change plus : il sert de
+             # référence (audit, reçus, synchronisation) et doit rester unique.
+             values["code"] = old.code
+diff -ruN a/app/services/sales.py b/app/services/sales.py
+--- a/app/services/sales.py	2026-12-03 14:36:27.706678079 +0000
++++ b/app/services/sales.py	2026-12-03 14:36:27.705264493 +0000
+@@ -17,21 +17,30 @@
+ from app.core.errors import BusinessRuleError, PermissionDeniedError, ValidationError
+ from app.core.security import Permission, UserContext
+ from app.core.utils import local_day_bounds, local_today, now_utc, to_iso
+-from app.models import Lot, Payment, PaymentMethod, Product, Sale, SaleLine
++from app.models import (
++    Lot,
++    Payment,
++    PaymentMethod,
++    Product,
++    Sale,
++    SaleLine,
++    SaleServiceLine,
++    Service,
++)
+ from app.repositories import (
+     AuditRepository,
++    CashRepository,
+     LotRepository,
+     MovementRepository,
+-    ProductRepository,
+-    SettingsRepository,
+-     CashRepository,
+     PaymentMethodRepository,
++    ProductRepository,
+     SaleRepository,
+     SequenceRepository,
++    ServiceRepository,
++    SettingsRepository,
+     StatsRepository,
+ )
+ 
+-
+ MAX_AMOUNT = 100_000_000
+ _PHONE = re.compile(r"^[0-9+() .-]{6,20}$")
+ 
+@@ -46,6 +55,16 @@
+ 
+ 
+ @dataclass(frozen=True)
++class ServiceItem:
++    """Acte (consultation, examen, accouchement...) ajouté à la vente."""
++
++    service_id: int
++    quantite: int = 1
++    remise: int = 0
++    prix_unitaire: int | None = None  # saisie libre : seulement pour un acte à prix modifiable
++
++
++@dataclass(frozen=True)
+ class PaymentInput:
+     method_code: str
+     montant: int
+@@ -63,6 +82,15 @@
+ 
+ 
+ @dataclass(frozen=True)
++class QuoteServiceLine:
++    service: Service
++    quantite: int
++    prix_unitaire: int
++    remise: int
++    total: int
++
++
++@dataclass(frozen=True)
+ class Quote:
+     lignes: list[QuoteLine]
+     brut: int
+@@ -70,6 +98,7 @@
+     taux_taxe_bp: int
+     taxes: int
+     net: int
++    actes: list[QuoteServiceLine] = field(default_factory=list)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -83,6 +112,7 @@
+     sale: Sale
+     lines: list[SaleLine]
+     payments: list[Payment]
++    service_lines: list[SaleServiceLine] = field(default_factory=list)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -93,6 +123,7 @@
+     monnaie: int = 0
+     deja_traitee: bool = False
+     notes: list[str] = field(default_factory=list)
++    service_lines: list[SaleServiceLine] = field(default_factory=list)
+ 
+ 
+ def compute_tax(taxable: int, taux_bp: int) -> int:
+@@ -116,6 +147,7 @@
+         self._sales = SaleRepository(conn)
+         self._sequences = SequenceRepository(conn)
+         self._stats = StatsRepository(conn)
++        self._services = ServiceRepository(conn)
+ 
+     # Recherche produit pour la caisse
+     def search_products(
+@@ -155,12 +187,22 @@
+ 
+     # Devis
+     def quote(
+-        self, ctx: UserContext, items: list[CartItem], remise_globale: int = 0
++        self,
++        ctx: UserContext,
++        items: list[CartItem],
++        remise_globale: int = 0,
++        service_items: list[ServiceItem] | None = None,
+     ) -> Quote:
+         ctx.require(Permission.SALES_CREATE)
+-        return self._quote(ctx, items, remise_globale)
++        return self._quote(ctx, items, remise_globale, service_items or [])
+ 
+-    def _quote(self, ctx: UserContext, items: list[CartItem], remise_globale: int) -> Quote:
++    def _quote(
++        self,
++        ctx: UserContext,
++        items: list[CartItem],
++        remise_globale: int,
++        service_items: list[ServiceItem] | None = None,
++    ) -> Quote:
+         if not isinstance(remise_globale, int) or remise_globale < 0:
+             raise ValidationError("Remise globale invalide.")
+ 
+@@ -174,7 +216,15 @@
+             gross_before_discount += line.quantite * line.prix_unitaire
+             total_discount += line.remise
+ 
+-        brut = sum(line.total for line in lignes)
++        actes: list[QuoteServiceLine] = []
++
++        for service_item in service_items or []:
++            acte = self._price_service(ctx, service_item)
++            actes.append(acte)
++            gross_before_discount += acte.quantite * acte.prix_unitaire
++            total_discount += acte.remise
++
++        brut = sum(line.total for line in lignes) + sum(acte.total for acte in actes)
+ 
+         if remise_globale > brut:
+             raise ValidationError("La remise globale dépasse le montant de la vente.")
+@@ -191,7 +241,39 @@
+         taxable = brut - remise_globale
+         taxes = compute_tax(taxable, taux)
+ 
+-        return Quote(lignes, brut, remise_globale, taux, taxes, taxable + taxes)
++        return Quote(lignes, brut, remise_globale, taux, taxes, taxable + taxes, actes)
++
++    def _price_service(self, ctx: UserContext, item: ServiceItem) -> QuoteServiceLine:
++        if not isinstance(item.quantite, int) or item.quantite < 1:
++            raise ValidationError("La quantité doit être d'au moins 1.")
++
++        if not isinstance(item.remise, int) or item.remise < 0:
++            raise ValidationError("Remise de ligne invalide.")
++
++        service = self._services.get(item.service_id)
++
++        if service is None or not service.is_active:
++            raise BusinessRuleError("Acte introuvable ou désactivé.")
++
++        if item.prix_unitaire is None or item.prix_unitaire == service.prix:
++            prix = service.prix
++        else:
++            # Prix saisi à la facturation : libre pour un acte « à prix modifiable »
++            # (forfait d'accouchement, soins variables...), sinon réservé au droit de modifier
++            # les prix.
++            if not service.prix_modifiable:
++                ctx.require(Permission.PRICE_EDIT)
++            prix = item.prix_unitaire
++
++        if not isinstance(prix, int) or prix <= 0 or prix > MAX_AMOUNT:
++            raise BusinessRuleError(f"« {service.libelle} » n'a pas de prix valide.")
++
++        brut_ligne = item.quantite * prix
++
++        if item.remise > brut_ligne:
++            raise ValidationError("La remise d'une ligne dépasse son montant.")
++
++        return QuoteServiceLine(service, item.quantite, prix, item.remise, brut_ligne - item.remise)
+ 
+     def _price_item(self, ctx: UserContext, item: CartItem) -> QuoteLine:
+         if not isinstance(item.quantite, int) or item.quantite < 1:
+@@ -252,6 +334,7 @@
+         remise_globale: int = 0,
+         client_nom: str = "",
+         client_telephone: str = "",
++        service_items: list[ServiceItem] | None = None,
+     ) -> SaleResult:
+         ctx.require(Permission.SALES_CREATE)
+ 
+@@ -263,7 +346,7 @@
+         if not token or len(token) > 64:
+             raise ValidationError("Jeton de vente invalide.")
+ 
+-        if not items:
++        if not items and not service_items:
+             raise ValidationError("Le panier est vide.")
+ 
+         nom = " ".join(client_nom.split()) or None
+@@ -284,6 +367,7 @@
+                     self._sales.lines(existing.id),
+                     self._sales.payments(existing.id),
+                     deja_traitee=True,
++                    service_lines=self._sales.service_lines(existing.id),
+                 )
+ 
+             session = self._cash.get_open(ctx.user_id)
+@@ -293,7 +377,7 @@
+                     "Ouvrez d'abord votre caisse pour enregistrer une vente."
+                 )
+ 
+-            quote = self._quote(ctx, items, remise_globale)
++            quote = self._quote(ctx, items, remise_globale, service_items or [])
+             applied, monnaie = self._apply_payments(quote.net, payments)
+             paye = sum(amount for _, amount, _ in applied)
+ 
+@@ -327,6 +411,21 @@
+             for line in quote.lignes:
+                 nb_lignes += self._sell_line(ctx, sale_id, line, today)
+ 
++            for acte in quote.actes:
++                self._sales.insert_service_line(
++                    {
++                        "sale_id": sale_id,
++                        "service_id": acte.service.id,
++                        # Libellé et département figés : une facture émise ne change plus.
++                        "libelle": acte.service.libelle,
++                        "departement": acte.service.departement,
++                        "quantite": acte.quantite,
++                        "prix_unitaire": acte.prix_unitaire,
++                        "remise": acte.remise,
++                        "montant_ligne": acte.total,
++                    }
++                )
++
+             self._record_payments(
+                 ctx, sale_id, session.id, applied, to_iso(now), today.year, "ENCAISSEMENT"
+             )
+@@ -336,7 +435,12 @@
+                 action="SALE_VALIDATED",
+                 entity_type="sale",
+                 entity_id=sale_id,
+-                details={"net": quote.net, "lignes": nb_lignes, "paye": paye},
++                details={
++                    "net": quote.net,
++                    "lignes": nb_lignes,
++                    "actes": len(quote.actes),
++                    "paye": paye,
++                },
+             )
+ 
+             sale = self._sales.get(sale_id)
+@@ -348,6 +452,7 @@
+             self._sales.lines(sale_id),
+             self._sales.payments(sale_id),
+             monnaie=monnaie,
++            service_lines=self._sales.service_lines(sale_id),
+         )
+ 
+     # Répartition FEFO
+@@ -640,6 +745,7 @@
+             sale,
+             self._sales.lines(sale_id),
+             self._sales.payments(sale_id),
++            self._sales.service_lines(sale_id),
+         )
+ 
+     # Méthodes internes
+diff -ruN a/app/ui/cash_pages.py b/app/ui/cash_pages.py
+--- a/app/ui/cash_pages.py	2026-12-03 14:36:27.715540610 +0000
++++ b/app/ui/cash_pages.py	2026-12-03 14:36:27.714201773 +0000
+@@ -7,7 +7,7 @@
+ from pathlib import Path
+ from typing import TYPE_CHECKING
+ 
+-from PySide6.QtCore import QUrl
++from PySide6.QtCore import Qt, QUrl
+ from PySide6.QtGui import QDesktopServices
+ from PySide6.QtWidgets import (
+     QCheckBox,
+@@ -26,7 +26,7 @@
+ from app.core.errors import AppError
+ from app.core.security import Permission
+ from app.core.utils import format_fcfa, format_local
+-from app.models import CashSession, Product
++from app.models import CashSession, Product, Service
+ from app.services.cash import SessionSummary
+ from app.services.sales import (
+     CartItem,
+@@ -34,6 +34,7 @@
+     Quote,
+     SaleResult,
+     SellableProduct,
++    ServiceItem,
+ )
+ from app.ui.theme import (
+     ROSE_DARK,
+@@ -121,6 +122,24 @@
+         return self.product.prix_vente
+ 
+ 
++@dataclass
++class ActLine:
++    """Acte du panier (consultation, examen...) : mêmes gestes qu'un produit, sans stock."""
++
++    service: Service
++    quantite: int = 1
++    remise: int = 0
++    prix_unitaire: int | None = None  # prix saisi pour un acte à prix modifiable
++
++    @property
++    def unite(self) -> str:
++        return "acte"
++
++    @property
++    def prix(self) -> int:
++        return self.prix_unitaire or self.service.prix
++
++
+ class CashPage(QWidget):
+     """Point de vente : recherche à gauche, panier et paiement à droite."""
+ 
+@@ -131,6 +150,7 @@
+         self.session = session
+         self.token = uuid.uuid4().hex
+         self.cart: list[CartLine] = []
++        self.acts: list[ActLine] = []
+         self._results: list[SellableProduct] = []
+         self._quote: Quote | None = None
+         self._methods: list[tuple[str, str]] = []
+@@ -206,8 +226,70 @@
+             self._update_add_buttons
+         )
+ 
++        self._build_acts_block(layout)
++
+         return panel
+ 
++    def _build_acts_block(self, layout: QVBoxLayout) -> None:
++        """Actes facturables (consultation, examens, accouchement...) : aucun stock."""
++        try:
++            services = self.win.service_catalog.list_for_billing(self.win.ctx)
++        except AppError:
++            services = []
++
++        self._services: dict[str, Service] = {}
++        self.act_block = QWidget()
++        block = QVBoxLayout(self.act_block)
++        block.setContentsMargins(0, 8, 0, 0)
++        block.addWidget(make_label("Actes", "sectionTitle"))
++
++        row = QHBoxLayout()
++        self.act_picker = QComboBox()
++        self.act_picker.setEditable(True)
++        self.act_picker.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
++        for service in services:
++            label = f"{service.libelle} · {format_fcfa(service.prix)}"
++            self._services[label] = service
++            self.act_picker.addItem(label)
++        completer = self.act_picker.completer()
++        if completer is not None:
++            completer.setFilterMode(Qt.MatchFlag.MatchContains)
++            completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
++        self.act_picker.setCurrentIndex(-1)
++        self.act_picker.lineEdit().setPlaceholderText("Choisir un acte (consultation, examen…)")
++
++        self.btn_add_act = make_button("Ajouter l'acte")
++        self.btn_add_act.clicked.connect(lambda _checked=False: self._add_act())
++        row.addWidget(self.act_picker, 1)
++        row.addWidget(self.btn_add_act)
++        block.addLayout(row)
++
++        layout.addWidget(self.act_block)
++        self.act_block.setVisible(bool(services))  # rien à afficher sans catalogue
++
++    def _add_act(self) -> None:
++        service = self._services.get(self.act_picker.currentText())
++        if service is None:
++            self.error.setText("Choisissez un acte dans la liste.")
++            return
++        prix: int | None = None
++        if service.prix_modifiable:
++            value, ok = QInputDialog.getInt(
++                self, "Prix de l'acte", f"Prix de « {service.libelle} » (FCFA) :",
++                service.prix, 1, 100_000_000,
++            )
++            if not ok:
++                return
++            prix = value
++        for line in self.acts:
++            if line.service.id == service.id and line.prix == (prix or service.prix) and not line.remise:
++                line.quantite += 1
++                break
++        else:
++            self.acts.append(ActLine(service, prix_unitaire=prix))
++        self.act_picker.setCurrentIndex(-1)
++        self._refresh()
++
+     def _build_cart_panel(self) -> QFrame:
+         panel = QFrame()
+         panel.setObjectName("panel")
+@@ -493,14 +575,18 @@
+ 
+         self._refresh()
+ 
+-    def _selected_line(self) -> CartLine | None:
++    def _rows(self) -> list[ActLine | CartLine]:
++        """Lignes affichées dans le panier : les actes d'abord, puis les produits."""
++        return [*self.acts, *self.cart]
++
++    def _position(self, line: ActLine | CartLine) -> int:
++        return next(i for i, other in enumerate(self._rows()) if other is line)
++
++    def _selected_line(self) -> ActLine | CartLine | None:
+         index = selected_index(self.cart_table)
++        rows = self._rows()
+ 
+-        return (
+-            self.cart[index]
+-            if index is not None and index < len(self.cart)
+-            else None
+-        )
++        return rows[index] if index is not None and index < len(rows) else None
+ 
+     def _change_qty(self, delta: int) -> None:
+         line = self._selected_line()
+@@ -510,9 +596,7 @@
+ 
+         line.quantite = max(1, line.quantite + delta)
+ 
+-        self._refresh(
+-            keep=self.cart.index(line)
+-        )
++        self._refresh(keep=self._position(line))
+ 
+     def _ask_qty(self) -> None:
+         line = self._selected_line()
+@@ -531,9 +615,7 @@
+ 
+         if ok:
+             line.quantite = value
+-            self._refresh(
+-                keep=self.cart.index(line)
+-            )
++            self._refresh(keep=self._position(line))
+ 
+     def _ask_discount(self) -> None:
+         line = self._selected_line()
+@@ -552,19 +634,23 @@
+ 
+         if ok:
+             line.remise = value
+-            self._refresh(
+-                keep=self.cart.index(line)
+-            )
++            self._refresh(keep=self._position(line))
+ 
+     def _remove(self) -> None:
+         line = self._selected_line()
+ 
+-        if line is not None:
+-            self.cart.remove(line)
+-            self._refresh()
++        if line is None:
++            return
++
++        if isinstance(line, ActLine):
++            self.acts = [other for other in self.acts if other is not line]
++        else:
++            self.cart = [other for other in self.cart if other is not line]
++        self._refresh()
+ 
+     def _clear(self) -> None:
+         self.cart.clear()
++        self.acts.clear()
+         self.pay_amount.setValue(0)
+         self.discount.setValue(0)
+         self._refresh()
+@@ -580,6 +666,12 @@
+             for line in self.cart
+         ]
+ 
++    def _service_items(self) -> list[ServiceItem]:
++        return [
++            ServiceItem(line.service.id, line.quantite, line.remise, line.prix_unitaire)
++            for line in self.acts
++        ]
++
+     def _update_cart_buttons(self) -> None:
+         has = self._selected_line() is not None
+ 
+@@ -628,19 +720,23 @@
+                 self.win.ctx,
+                 self._items(),
+                 self.discount.value(),
++                self._service_items(),
+             )
+         except AppError as exc:
+             self._quote = None
+             self.error.setText(str(exc))
+ 
+-        self.cart_table.setRowCount(len(self.cart))
++        rows = self._rows()
++        self.cart_table.setRowCount(len(rows))
+ 
+-        for row, line in enumerate(self.cart):
++        for row, line in enumerate(rows):
+             fill_row(
+                 self.cart_table,
+                 row,
+                 [
+-                    line.product.nom_commercial,
++                    line.service.libelle
++                    if isinstance(line, ActLine)
++                    else line.product.nom_commercial,
+                     line.unite,
+                     str(line.quantite),
+                     format_fcfa(line.prix),
+@@ -654,7 +750,7 @@
+ 
+         fit_columns(self.cart_table, 0)
+ 
+-        if keep is not None and keep < len(self.cart):
++        if keep is not None and keep < len(rows):
+             self.cart_table.selectRow(keep)
+ 
+         quote = self._quote
+@@ -698,7 +794,7 @@
+         )
+ 
+         self.btn_validate.setEnabled(
+-            bool(self.cart) and quote is not None
++            bool(self.cart or self.acts) and quote is not None
+         )
+ 
+         self._update_cart_buttons()
+@@ -721,6 +817,7 @@
+                 remise_globale=self.discount.value(),
+                 client_nom=self.client_nom.text(),
+                 client_telephone=self.client_tel.text(),
++                service_items=self._service_items(),
+             )
+         except AppError as exc:
+             self.error.setText(str(exc))
+diff -ruN a/app/ui/lot_pages.py b/app/ui/lot_pages.py
+--- a/app/ui/lot_pages.py	2026-12-03 14:36:27.722270433 +0000
++++ b/app/ui/lot_pages.py	2026-12-03 14:36:27.721159553 +0000
+@@ -138,9 +138,9 @@
+         for row, lot in enumerate(self._lots):
+             cells = [
+                 f"{lot.product_code} : {lot.product_nom}",
+-                lot.numero_lot,
++                lot.numero_lot if lot.product_suivi_lot else "(sans lot)",
+                 lot.supplier_nom,
+-                format_date(lot.date_peremption),
++                format_date(lot.date_peremption) if lot.product_suivi_lot else "—",
+                 format_date(lot.date_reception),
+                 lot.format_quantity(lot.quantite_recue),
+                 lot.format_quantity(lot.quantite_disponible),
+@@ -293,6 +293,10 @@
+     def _refresh_packaging(self) -> None:
+         product = self._current_product()
+         self.cond.clear()
++        # Produit sans lot (carnets...) : ni numéro de lot ni dates à saisir, un lot interne est créé.
++        with_lot = product is None or product.suivi_lot
++        for widget in (self.numero, self.fab_known, self.fab_date, self.peremption):
++            self.form.setRowVisible(widget, with_lot)
+         if product is None:
+             self.hint.setText("Choisissez un produit de la liste.")
+             return
+@@ -305,6 +309,10 @@
+             )
+         else:
+             self.hint.setText(f"Le stock est compté en {product.unite_vente}.")
++        if not product.suivi_lot:
++            self.hint.setText(
++                self.hint.text() + " Produit sans lot : aucun numéro de lot ni péremption à saisir."
++            )
+ 
+     def _submit(self) -> None:
+         product = self._current_product()
+@@ -356,11 +364,13 @@
+ 
+         self.form.addRow("Produit", make_label(f"{lot.product_code} : {lot.product_nom}"))
+         self.form.addRow("Fournisseur", make_label(lot.supplier_nom))
+-        self.form.addRow("N° de lot", make_label(lot.numero_lot))
+-        self.form.addRow(
+-            "Fabrication", make_label(format_date(lot.date_fabrication) if lot.date_fabrication else "—")
+-        )
+-        self.form.addRow("Péremption", make_label(format_date(lot.date_peremption)))
++        if lot.product_suivi_lot:
++            self.form.addRow("N° de lot", make_label(lot.numero_lot))
++            self.form.addRow(
++                "Fabrication",
++                make_label(format_date(lot.date_fabrication) if lot.date_fabrication else "—"),
++            )
++            self.form.addRow("Péremption", make_label(format_date(lot.date_peremption)))
+         self.form.addRow("Stock actuel", make_label(lot.format_quantity(lot.quantite_disponible)))
+ 
+         self.cond = QComboBox()
+diff -ruN a/app/ui/main_window.py b/app/ui/main_window.py
+--- a/app/ui/main_window.py	2026-12-03 14:36:27.727236803 +0000
++++ b/app/ui/main_window.py	2026-12-03 14:36:27.726268444 +0000
+@@ -24,7 +24,8 @@
+ from app.core.config import Settings
+ from app.core.errors import AppError
+ from app.core.security import Permission, UserContext
+-from app.models import Lot, Product, Supplier, User
++from app.models import Lot, Product, Service, Supplier, User
++from app.services.actes import ServiceCatalog
+ from app.services.app_settings import AppSettingsService
+ from app.services.auth import AuthService
+ from app.services.cash import CashService
+@@ -49,6 +50,7 @@
+ )
+ from app.ui.product_pages import ProductFormPage, ProductsPage
+ from app.ui.sales_pages import SaleDetailPage, SalesPage
++from app.ui.service_pages import ServiceFormPage, ServicesPage
+ from app.ui.settings_page import SettingsPage
+ from app.ui.supplier_pages import SupplierFormPage, SuppliersPage
+ from app.ui.sync_pages import SyncConnectPage, SyncPage, describe
+@@ -69,6 +71,7 @@
+         self.users = UserService(conn)
+         self.products = ProductService(conn)
+         self.suppliers = SupplierService(conn)
++        self.service_catalog = ServiceCatalog(conn)
+         self.lots = LotService(conn)
+         self.inventory = InventoryService(conn)
+         self.cash = CashService(conn)
+@@ -271,6 +274,14 @@
+         self._set_active("suppliers")
+         self.navigate(SuppliersPage(self))
+ 
++    def show_services(self) -> None:
++        self._set_active("services")
++        self.navigate(ServicesPage(self))
++
++    def show_service_form(self, service: Service | None = None) -> None:
++        self._set_active("services")
++        self.navigate(ServiceFormPage(self, service))
++
+     def show_supplier_form(
+         self,
+         supplier: Supplier | None = None,
+@@ -398,6 +409,8 @@
+ 
+         if ctx.has(Permission.SUPPLIERS_VIEW):
+             self._add_nav("suppliers", "Fournisseurs", self.show_suppliers)
++        if ctx.has(Permission.SERVICES_EDIT):
++            self._add_nav("services", "Actes", self.show_services)
+ 
+         if ctx.has(Permission.REPORTS_STOCK):
+             self._add_nav("inventory", "Inventaire", self.show_inventory)
+diff -ruN a/app/ui/product_pages.py b/app/ui/product_pages.py
+--- a/app/ui/product_pages.py	2026-12-03 14:36:27.732329439 +0000
++++ b/app/ui/product_pages.py	2026-12-03 14:36:27.731216096 +0000
+@@ -2,19 +2,21 @@
+ 
+ from __future__ import annotations
+ 
++from dataclasses import replace
+ from typing import TYPE_CHECKING
+ 
+ from PySide6.QtCore import Qt
+ from PySide6.QtWidgets import (
++    QCheckBox,
+     QComboBox,
++    QCompleter,
+     QHBoxLayout,
+     QLineEdit,
+     QMessageBox,
+     QVBoxLayout,
+     QWidget,
+-    QCompleter
+ )
+-from dataclasses import replace
++
+ from app.core.enums import Forme, SousUnite, UniteVente
+ from app.core.errors import AppError
+ from app.core.security import Permission
+@@ -275,6 +277,13 @@
+         self.seuil = make_spin(1_000_000)
+         self.seuil.setValue(product.seuil_minimal if product else 0)
+         self.seuil_hint = make_label("", "muted")
++        # Carnets, fournitures... : stock compté en quantité simple, sans numéro de lot ni péremption.
++        self.suivi_lot = QCheckBox("Suivre par numéro de lot et date de péremption")
++        self.suivi_lot.setChecked(product.suivi_lot if product else True)
++        self.suivi_lot.setToolTip(
++            "Décochez pour un produit sans lot (carnet, fourniture) : le stock est compté en "
++            "quantité simple, sans numéro de lot ni date de péremption à saisir."
++        )
+ 
+         self.form.addRow("Code-barres", self.barcode)
+         self.form.addRow("Nom commercial *", self.nom)
+@@ -289,6 +298,7 @@
+         self.form.addRow("Prix de vente (sous-unité)", self.prix_sous_unite)
+         self.form.addRow("Seuil minimal de stock", self.seuil)
+         self.form.addRow("", self.seuil_hint)
++        self.form.addRow("Suivi du stock", self.suivi_lot)
+ 
+         # Les prix ne se modifient qu'avec la permission « price.edit » (contrôlée aussi
+         # dans le service).
+@@ -305,6 +315,7 @@
+         if self._packaging_locked:
+             self.sous_unite.setEnabled(False)
+             self.par_unite.setEnabled(False)
++            self.suivi_lot.setEnabled(False)
+             self.body.insertWidget(
+                 self.body.indexOf(self.error),
+                 make_label(
+@@ -397,6 +408,7 @@
+             prix_vente=self.prix_vente.value(),
+             prix_vente_sous_unite=self.prix_sous_unite.value(),
+             seuil_minimal=self.seuil.value(),
++            suivi_lot=self.suivi_lot.isChecked(),
+         )
+         try:
+             if self._product is None:
+diff -ruN a/app/ui/sales_pages.py b/app/ui/sales_pages.py
+--- a/app/ui/sales_pages.py	2026-12-03 14:36:27.737307660 +0000
++++ b/app/ui/sales_pages.py	2026-12-03 14:36:27.736311652 +0000
+@@ -12,6 +12,7 @@
+     QWidget,
+ )
+ 
++from app.core.enums import DEPARTEMENT_LABELS
+ from app.core.errors import AppError
+ from app.core.security import Permission
+ from app.core.utils import format_fcfa, format_local
+@@ -212,17 +213,32 @@
+             )
+ 
+         lines = make_table(
+-            ["Produit", "Lot", "Qté", "Prix unitaire", "Remise", "Montant"],
++            ["Produit / acte", "Lot / Dép.", "Qté", "Prix unitaire", "Remise", "Montant"],
+             stretch_column=0,
+         )
+-        lines.setRowCount(len(details.lines))
+-        for row, line in enumerate(details.lines):
++        acts = details.service_lines
++        lines.setRowCount(len(acts) + len(details.lines))
++        for row, act in enumerate(acts):
++            fill_row(
++                lines,
++                row,
++                [
++                    act.libelle,
++                    DEPARTEMENT_LABELS.get(act.departement, act.departement),
++                    str(act.quantite),
++                    format_fcfa(act.prix_unitaire),
++                    format_fcfa(act.remise) if act.remise else "",
++                    format_fcfa(act.montant_ligne),
++                ],
++                right=(2, 3, 4, 5),
++            )
++        for row, line in enumerate(details.lines, start=len(acts)):
+             fill_row(
+                 lines,
+                 row,
+                 [
+                     f"{line.product_code} : {line.product_nom}",
+-                    line.numero_lot,
++                    line.numero_lot if line.suivi_lot else "—",
+                     f"{line.quantite} {line.unite}",
+                     format_fcfa(line.prix_unitaire),
+                     format_fcfa(line.remise) if line.remise else "",
+diff -ruN a/app/ui/service_pages.py b/app/ui/service_pages.py
+--- a/app/ui/service_pages.py	1970-01-01 00:00:00.000000000 +0000
++++ b/app/ui/service_pages.py	2026-12-03 14:36:27.740771515 +0000
+@@ -0,0 +1,207 @@
++"""Pages du catalogue d'actes : liste et formulaire (consultations, examens, accouchements...)."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from PySide6.QtWidgets import (
++    QCheckBox,
++    QComboBox,
++    QHBoxLayout,
++    QLineEdit,
++    QMessageBox,
++    QVBoxLayout,
++    QWidget,
++)
++
++from app.core.enums import DEPARTEMENT_LABELS, Departement
++from app.core.errors import AppError
++from app.core.utils import format_fcfa
++from app.models import Service
++from app.services.actes import ServiceInput
++from app.ui.theme import (
++    MUTED,
++    CardPage,
++    fill_row,
++    fit_columns,
++    make_button,
++    make_label,
++    make_spin,
++    make_table,
++    selected_index,
++)
++
++if TYPE_CHECKING:
++    from app.ui.main_window import MainWindow
++
++_COLUMNS = ["Acte", "Département", "Prix", "Prix libre", "Statut"]
++_STATUS_FILTERS = [("Actifs", True), ("Désactivés", False), ("Tous", None)]
++
++
++class ServicesPage(QWidget):
++    def __init__(self, win: MainWindow) -> None:
++        super().__init__()
++        self.win = win
++        self._services: list[Service] = []
++
++        layout = QVBoxLayout(self)
++        layout.setContentsMargins(0, 0, 0, 0)
++        layout.setSpacing(14)
++        layout.addWidget(make_label("Actes", "title"))
++        layout.addWidget(
++            make_label(
++                "Consultations, examens, accouchements, soins… facturables à la caisse, "
++                "sans stock ni numéro de lot.",
++                "muted",
++            )
++        )
++
++        self.search = QLineEdit()
++        self.search.setPlaceholderText("Rechercher (acte, département)…")
++        self.status_filter = QComboBox()
++        for label, value in _STATUS_FILTERS:
++            self.status_filter.addItem(label, value)
++        self.btn_new = make_button("Nouvel acte")
++        self.btn_edit = make_button("Modifier", "secondary")
++        self.btn_toggle = make_button("Désactiver", "secondary")
++        self.btn_new.clicked.connect(lambda _checked=False: win.show_service_form(None))
++        self.btn_edit.clicked.connect(lambda _checked=False: self._edit())
++        self.btn_toggle.clicked.connect(lambda _checked=False: self._toggle())
++        self.search.textChanged.connect(lambda _text: self.reload())
++        self.status_filter.currentIndexChanged.connect(lambda _index: self.reload())
++
++        bar = QHBoxLayout()
++        bar.setSpacing(8)
++        bar.addWidget(self.search, 1)
++        bar.addWidget(self.status_filter)
++        bar.addWidget(self.btn_new)
++        bar.addWidget(self.btn_edit)
++        bar.addWidget(self.btn_toggle)
++        layout.addLayout(bar)
++
++        self.table = make_table(_COLUMNS)
++        self.table.itemSelectionChanged.connect(self._update_buttons)
++        self.table.itemDoubleClicked.connect(lambda _item: self._edit())
++        layout.addWidget(self.table, 1)
++        self.reload()
++
++    def reload(self) -> None:
++        index = selected_index(self.table)
++        selected_id = self._services[index].id if index is not None else None
++        try:
++            services = self.win.service_catalog.list_services(self.win.ctx, self.search.text())
++        except AppError as exc:
++            QMessageBox.warning(self, "Action impossible", str(exc))
++            return
++        wanted = self.status_filter.currentData()
++        self._services = [s for s in services if wanted is None or s.is_active == wanted]
++        self.table.setRowCount(len(self._services))
++        for row, s in enumerate(self._services):
++            fill_row(
++                self.table,
++                row,
++                [
++                    s.libelle,
++                    s.departement_label,
++                    format_fcfa(s.prix),
++                    "Oui" if s.prix_modifiable else "Non",
++                    "Actif" if s.is_active else "Désactivé",
++                ],
++                foreground=None if s.is_active else MUTED,
++                right=(2,),
++            )
++            if s.id == selected_id:
++                self.table.selectRow(row)
++        fit_columns(self.table, 0)
++        self._update_buttons()
++
++    def _selected(self) -> Service | None:
++        index = selected_index(self.table)
++        return self._services[index] if index is not None else None
++
++    def _update_buttons(self) -> None:
++        service = self._selected()
++        for button in (self.btn_edit, self.btn_toggle):
++            button.setEnabled(service is not None)
++        inactive = service is not None and not service.is_active
++        self.btn_toggle.setText("Réactiver" if inactive else "Désactiver")
++
++    def _edit(self) -> None:
++        service = self._selected()
++        if service is not None:
++            self.win.show_service_form(service)
++
++    def _toggle(self) -> None:
++        service = self._selected()
++        if service is None:
++            return
++        activate = not service.is_active
++        if not activate:
++            answer = QMessageBox.question(
++                self,
++                "Désactiver l'acte",
++                f"Désactiver « {service.libelle} » ?\n"
++                "Il ne sera plus proposé à la caisse ; les factures déjà émises sont conservées.",
++            )
++            if answer != QMessageBox.StandardButton.Yes:
++                return
++        try:
++            self.win.service_catalog.set_active(self.win.ctx, service.id, activate)
++        except AppError as exc:
++            QMessageBox.warning(self, "Action impossible", str(exc))
++            return
++        self.reload()
++
++
++class ServiceFormPage(CardPage):
++    def __init__(self, win: MainWindow, service: Service | None = None) -> None:
++        super().__init__(
++            "Modifier l'acte" if service else "Nouvel acte",
++            "Le prix modifié ici ne change pas les factures déjà émises.",
++        )
++        self.win = win
++        self._service = service
++        self.libelle = QLineEdit(service.libelle if service else "")
++        self.libelle.setPlaceholderText("Ex. : Consultation générale, Échographie, Accouchement")
++        self.departement = QComboBox()
++        for dep in Departement:
++            self.departement.addItem(DEPARTEMENT_LABELS[dep.value], dep.value)
++        if service:
++            self.departement.setCurrentIndex(self.departement.findData(service.departement))
++        self.prix = make_spin(100_000_000, minimum=0, suffix=" FCFA")
++        self.prix.setValue(service.prix if service else 0)
++        self.libre = QCheckBox("Prix modifiable à la caisse")
++        self.libre.setChecked(service.prix_modifiable if service else False)
++        self.libre.setToolTip(
++            "Pour un forfait ou un soin de montant variable : le caissier saisit le prix au "
++            "moment de la facturation (le prix ci-dessus sert de valeur proposée)."
++        )
++        self.form.addRow("Libellé *", self.libelle)
++        self.form.addRow("Département *", self.departement)
++        self.form.addRow("Prix *", self.prix)
++        self.form.addRow("", self.libre)
++
++        save = make_button("Enregistrer")
++        save.clicked.connect(lambda _checked=False: self._submit())
++        self.libelle.returnPressed.connect(self._submit)
++        cancel = make_button("Annuler", "secondary")
++        cancel.clicked.connect(lambda _checked=False: win.show_services())
++        self.add_buttons(cancel, save)
++        self.libelle.setFocus()
++
++    def _submit(self) -> None:
++        data = ServiceInput(
++            libelle=self.libelle.text(),
++            departement=self.departement.currentData(),
++            prix=self.prix.value(),
++            prix_modifiable=self.libre.isChecked(),
++        )
++        try:
++            if self._service is None:
++                self.win.service_catalog.create_service(self.win.ctx, data)
++            else:
++                self.win.service_catalog.update_service(self.win.ctx, self._service.id, data)
++        except AppError as exc:
++            self.set_error(str(exc))
++            return
++        self.win.show_services()
+diff -ruN a/tests/test_actes.py b/tests/test_actes.py
+--- a/tests/test_actes.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_actes.py	2026-12-03 14:36:27.750578886 +0000
+@@ -0,0 +1,546 @@
++"""Catalogue d'actes, facturation mixte (produits + actes) et produits sans lot."""
++
++from __future__ import annotations
++
++import sqlite3
++
++import pytest
++
++from app.core.enums import Departement
++from app.core.errors import BusinessRuleError, PermissionDeniedError, ValidationError
++from app.core.security import UserContext
++from app.repositories import StatsRepository
++from app.services.actes import ServiceCatalog, ServiceInput
++from app.services.cash import CashService
++from app.services.lots import NO_EXPIRY, LotService
++from app.services.products import ProductService
++from app.services.sales import CartItem, PaymentInput, SaleService, ServiceItem
++from tests.conftest import FakeClock, product_input, stock_is_consistent
++
++
++@pytest.fixture
++def catalog(db: sqlite3.Connection) -> ServiceCatalog:
++    return ServiceCatalog(db)
++
++
++@pytest.fixture
++def sales(db: sqlite3.Connection, clock: FakeClock) -> SaleService:
++    return SaleService(db, clock)
++
++
++@pytest.fixture
++def consultation(catalog: ServiceCatalog, admin_ctx: UserContext):
++    return catalog.create_service(
++        admin_ctx, ServiceInput("Consultation générale", Departement.CONSULTATION, 3000)
++    )
++
++
++@pytest.fixture
++def forfait(catalog: ServiceCatalog, admin_ctx: UserContext):
++    return catalog.create_service(
++        admin_ctx,
++        ServiceInput("Accouchement normal", Departement.MATERNITE, 50000, prix_modifiable=True),
++    )
++
++
++@pytest.fixture
++def open_cash(db: sqlite3.Connection, clock: FakeClock, caisse_ctx: UserContext):
++    CashService(db, clock).open_session(caisse_ctx, 0)
++    return caisse_ctx
++
++
++# --- catalogue --------------------------------------------------------------------------
++def test_catalog_create_update_deactivate_and_audit(
++    catalog: ServiceCatalog, admin_ctx: UserContext, db: sqlite3.Connection
++) -> None:
++    created = catalog.create_service(
++        admin_ctx, ServiceInput("  Echographie   obstétricale ", "imagerie", 8000)
++    )
++    assert (created.libelle, created.departement, created.prix) == (
++        "Echographie obstétricale",
++        "IMAGERIE",
++        8000,
++    )
++    assert created.is_active and not created.prix_modifiable
++    assert created.departement_label == "Imagerie"
++
++    updated = catalog.update_service(
++        admin_ctx, created.id, ServiceInput("Echographie obstétricale", Departement.IMAGERIE, 9000)
++    )
++    assert updated.prix == 9000
++    assert catalog.set_active(admin_ctx, created.id, False).is_active is False
++    assert catalog.list_services(admin_ctx, only_active=True) == []
++    assert catalog.set_active(admin_ctx, created.id, True).is_active is True
++    actions = [
++        r[0] for r in db.execute("SELECT action FROM audit_log WHERE entity_type = 'service'")
++    ]
++    assert actions == [
++        "SERVICE_CREATED",
++        "SERVICE_UPDATED",
++        "SERVICE_DEACTIVATED",
++        "SERVICE_ACTIVATED",
++    ]
++
++
++def test_catalog_validation(catalog: ServiceCatalog, admin_ctx: UserContext, consultation) -> None:
++    with pytest.raises(BusinessRuleError, match="existe déjà"):
++        catalog.create_service(admin_ctx, ServiceInput("CONSULTATION GÉNÉRALE", "SOINS", 100))
++    with pytest.raises(BusinessRuleError, match="existe déjà"):  # accents ignorés aussi
++        catalog.create_service(admin_ctx, ServiceInput("consultation generale", "SOINS", 100))
++    for bad in (
++        ServiceInput("", "SOINS", 100),
++        ServiceInput("A", "SOINS", 100),
++        ServiceInput("Soin", "INCONNU", 100),
++        ServiceInput("Soin", "SOINS", 0),
++        ServiceInput("Soin", "SOINS", -5),
++        ServiceInput("Soin", "SOINS", 100_000_001),
++    ):
++        with pytest.raises(ValidationError):
++            catalog.create_service(admin_ctx, bad)
++    # Renommer en reprenant son propre libellé reste permis.
++    catalog.update_service(
++        admin_ctx, consultation.id, ServiceInput("Consultation générale", "CONSULTATION", 3500)
++    )
++
++
++def test_only_the_administrator_manages_the_catalog_but_sellers_can_list_it(
++    catalog: ServiceCatalog, caisse_ctx: UserContext, pharma_ctx: UserContext, consultation
++) -> None:
++    for ctx in (caisse_ctx, pharma_ctx):
++        with pytest.raises(PermissionDeniedError):
++            catalog.create_service(ctx, ServiceInput("Autre", "SOINS", 100))
++        with pytest.raises(PermissionDeniedError):
++            catalog.list_services(ctx)
++    assert [s.libelle for s in catalog.list_for_billing(caisse_ctx)] == ["Consultation générale"]
++
++
++def test_a_service_can_never_be_deleted(db: sqlite3.Connection, consultation) -> None:
++    with pytest.raises(sqlite3.IntegrityError, match="désactivez"):
++        db.execute("DELETE FROM services WHERE id = ?", (consultation.id,))
++
++
++# --- facturation d'actes ----------------------------------------------------------------
++def test_an_act_only_sale_touches_no_stock(
++    sales: SaleService, open_cash: UserContext, consultation, db: sqlite3.Connection
++) -> None:
++    result = sales.validate_sale(
++        open_cash,
++        token="a1",
++        items=[],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", 3000)],
++    )
++    assert result.sale.montant_net == 3000 and result.lines == []
++    [line] = result.service_lines
++    assert (line.libelle, line.departement, line.quantite, line.montant_ligne) == (
++        "Consultation générale",
++        "CONSULTATION",
++        1,
++        3000,
++    )
++    assert db.execute("SELECT COUNT(*) FROM stock_movements").fetchone()[0] == 0
++    assert StatsRepository(db).receivables() == (0, 0)
++
++
++def test_a_mixed_sale_adds_products_and_acts_in_one_bill(
++    sales: SaleService,
++    lots: LotService,
++    open_cash: UserContext,
++    admin_ctx: UserContext,
++    product,
++    supplier,
++    consultation,
++    db: sqlite3.Connection,
++    clock: FakeClock,
++) -> None:
++    lots.receive_stock(
++        admin_ctx,
++        product_id=product.id,
++        supplier_id=supplier.id,
++        numero_lot="L1",
++        date_peremption="2030-01-01",
++        quantite=50,
++    )
++    quote = sales.quote(
++        open_cash, [CartItem(product.id, 2)], service_items=[ServiceItem(consultation.id, 1)]
++    )
++    assert quote.brut == 2 * product.prix_vente + 3000 and len(quote.actes) == 1
++    result = sales.validate_sale(
++        open_cash,
++        token="m1",
++        items=[CartItem(product.id, 2)],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", quote.net)],
++    )
++    assert result.sale.montant_net == quote.net
++    assert len(result.lines) == 1 and len(result.service_lines) == 1
++    assert stock_is_consistent(db)
++    details = sales.get_details(open_cash, result.sale.id)
++    assert len(details.service_lines) == 1 and len(details.lines) == 1
++
++
++def test_an_unpaid_act_is_a_receivable_for_a_named_patient(
++    sales: SaleService, open_cash: UserContext, consultation, db: sqlite3.Connection
++) -> None:
++    with pytest.raises(BusinessRuleError, match="nom du client"):
++        sales.validate_sale(
++            open_cash,
++            token="c0",
++            items=[],
++            service_items=[ServiceItem(consultation.id)],
++            payments=[PaymentInput("ESPECES", 1000)],
++        )
++    sales.validate_sale(
++        open_cash,
++        token="c1",
++        items=[],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", 1000)],
++        client_nom="Mme Ndi",
++    )
++    assert StatsRepository(db).receivables() == (1, 2000)
++
++
++def test_price_rules_fixed_act_versus_open_price_act(
++    sales: SaleService, open_cash: UserContext, consultation, forfait
++) -> None:
++    with pytest.raises(PermissionDeniedError):  # prix fixe : modifier le prix exige le droit dédié
++        sales.quote(open_cash, [], service_items=[ServiceItem(consultation.id, prix_unitaire=100)])
++    quote = sales.quote(open_cash, [], service_items=[ServiceItem(forfait.id, prix_unitaire=65000)])
++    assert quote.net == 65000  # prix libre pour un forfait « à prix modifiable »
++    with pytest.raises(BusinessRuleError, match="prix valide"):
++        sales.quote(open_cash, [], service_items=[ServiceItem(forfait.id, prix_unitaire=0)])
++
++
++def test_quantity_discounts_and_bounds(
++    sales: SaleService, open_cash: UserContext, admin_ctx: UserContext, consultation
++) -> None:
++    assert (
++        sales.quote(admin_ctx, [], service_items=[ServiceItem(consultation.id, quantite=2)]).net
++        == 6000
++    )
++    with pytest.raises(ValidationError):
++        sales.quote(open_cash, [], service_items=[ServiceItem(consultation.id, quantite=0)])
++    with pytest.raises(ValidationError, match="dépasse"):
++        sales.quote(admin_ctx, [], service_items=[ServiceItem(consultation.id, remise=3001)])
++    discounted = sales.quote(
++        admin_ctx, [], service_items=[ServiceItem(consultation.id, remise=300)]
++    )
++    assert discounted.net == 2700
++
++
++def test_unknown_or_deactivated_acts_cannot_be_billed(
++    sales: SaleService,
++    open_cash: UserContext,
++    admin_ctx: UserContext,
++    catalog: ServiceCatalog,
++    consultation,
++) -> None:
++    with pytest.raises(BusinessRuleError, match="Acte introuvable"):
++        sales.quote(open_cash, [], service_items=[ServiceItem(9999)])
++    catalog.set_active(admin_ctx, consultation.id, False)
++    with pytest.raises(BusinessRuleError, match="désactivé"):
++        sales.quote(open_cash, [], service_items=[ServiceItem(consultation.id)])
++
++
++def test_an_empty_bill_is_refused(sales: SaleService, open_cash: UserContext) -> None:
++    with pytest.raises(ValidationError, match="vide"):
++        sales.validate_sale(open_cash, token="e1", items=[], service_items=[], payments=[])
++
++
++def test_invoice_lines_keep_the_label_and_price_of_the_day(
++    sales: SaleService,
++    open_cash: UserContext,
++    admin_ctx: UserContext,
++    catalog: ServiceCatalog,
++    consultation,
++    db: sqlite3.Connection,
++) -> None:
++    result = sales.validate_sale(
++        open_cash,
++        token="s1",
++        items=[],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", 3000)],
++    )
++    catalog.update_service(
++        admin_ctx, consultation.id, ServiceInput("Consultation spécialisée", "CONSULTATION", 9000)
++    )
++    [line] = sales.get_details(open_cash, result.sale.id).service_lines
++    assert (line.libelle, line.prix_unitaire) == ("Consultation générale", 3000)
++    with pytest.raises(sqlite3.IntegrityError):  # une ligne émise ne se modifie pas
++        db.execute("UPDATE sale_service_lines SET prix_unitaire = 1 WHERE id = ?", (line.id,))
++
++
++def test_replaying_the_same_token_returns_the_same_bill_with_its_acts(
++    sales: SaleService, open_cash: UserContext, consultation, db: sqlite3.Connection
++) -> None:
++    kwargs = dict(
++        token="r1",
++        items=[],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", 3000)],
++    )
++    first = sales.validate_sale(open_cash, **kwargs)
++    second = sales.validate_sale(open_cash, **kwargs)
++    assert second.deja_traitee and second.sale.id == first.sale.id
++    assert len(second.service_lines) == 1
++    assert db.execute("SELECT COUNT(*) FROM sale_service_lines").fetchone()[0] == 1
++
++
++def test_cancelling_a_bill_with_acts_keeps_everything_consistent(
++    sales: SaleService,
++    lots: LotService,
++    open_cash: UserContext,
++    admin_ctx: UserContext,
++    product,
++    supplier,
++    consultation,
++    db: sqlite3.Connection,
++    clock: FakeClock,
++) -> None:
++    lots.receive_stock(
++        admin_ctx,
++        product_id=product.id,
++        supplier_id=supplier.id,
++        numero_lot="L1",
++        date_peremption="2030-01-01",
++        quantite=10,
++    )
++    CashService(db, clock).open_session(
++        admin_ctx, 0
++    )  # le remboursement sort de la caisse de l'annuleur
++    result = sales.validate_sale(
++        open_cash,
++        token="x1",
++        items=[CartItem(product.id, 3)],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", 3000 + 3 * product.prix_vente)],
++    )
++    sales.cancel_sale(admin_ctx, result.sale.id, "Erreur de saisie")
++    assert (
++        db.execute("SELECT statut FROM sales WHERE id = ?", (result.sale.id,)).fetchone()[0]
++        == "ANNULEE"
++    )
++    assert db.execute("SELECT quantite_disponible FROM lots").fetchone()[0] == 10  # stock rendu
++    assert (
++        db.execute("SELECT COUNT(*) FROM sale_service_lines").fetchone()[0] == 1
++    )  # la trace reste
++    assert stock_is_consistent(db)
++
++
++# --- produits sans lot (carnets) ---------------------------------------------------------
++@pytest.fixture
++def carnet(products: ProductService, admin_ctx: UserContext):
++    return products.create_product(
++        admin_ctx,
++        product_input("CARNET", nom_commercial="Carnet de santé", prix_vente=500, suivi_lot=False),
++    )
++
++
++def test_a_product_without_lot_gets_an_internal_lot_per_reception(
++    lots: LotService,
++    admin_ctx: UserContext,
++    carnet,
++    supplier,
++    db: sqlite3.Connection,
++    clock: FakeClock,
++) -> None:
++    assert carnet.suivi_lot is False
++    first = lots.receive_stock(
++        admin_ctx,
++        product_id=carnet.id,
++        supplier_id=supplier.id,
++        numero_lot="",
++        date_peremption="",
++        quantite=100,
++    )
++    clock.advance(hours=1)
++    second = lots.receive_stock(
++        admin_ctx,
++        product_id=carnet.id,
++        supplier_id=supplier.id,
++        numero_lot="ignoré",
++        date_peremption="2030-01-01",
++        quantite=50,
++    )
++    for lot in (first, second):
++        assert lot.numero_lot.startswith("R-") and lot.date_peremption == NO_EXPIRY
++        assert lot.product_suivi_lot is False and lot.date_fabrication is None
++    assert first.numero_lot != second.numero_lot
++    assert stock_is_consistent(db)
++
++
++def test_a_product_without_lot_sells_oldest_reception_first_and_hides_the_lot(
++    sales: SaleService,
++    lots: LotService,
++    open_cash: UserContext,
++    admin_ctx: UserContext,
++    carnet,
++    supplier,
++    clock: FakeClock,
++) -> None:
++    lots.receive_stock(
++        admin_ctx,
++        product_id=carnet.id,
++        supplier_id=supplier.id,
++        numero_lot="",
++        date_peremption="",
++        quantite=2,
++    )
++    clock.advance(hours=1)
++    lots.receive_stock(
++        admin_ctx,
++        product_id=carnet.id,
++        supplier_id=supplier.id,
++        numero_lot="",
++        date_peremption="",
++        quantite=10,
++    )
++    assert [i.product.id for i in sales.search_products(open_cash)] == [carnet.id]
++    result = sales.validate_sale(
++        open_cash,
++        token="k1",
++        items=[CartItem(carnet.id, 5)],
++        payments=[PaymentInput("ESPECES", 2500)],
++    )
++    assert [(l.quantite, l.suivi_lot) for l in result.lines] == [
++        (2, False),
++        (3, False),
++    ]  # FIFO, 2 lignes
++    assert all(
++        l.suivi_lot is False for l in result.lines
++    )  # le reçu n'imprimera ni lot ni péremption
++
++
++def test_tracking_mode_cannot_change_once_stock_exists(
++    products: ProductService, lots: LotService, admin_ctx: UserContext, carnet, supplier
++) -> None:
++    products.update_product(
++        admin_ctx, carnet.id, product_input("X", nom_commercial="Carnet", suivi_lot=True)
++    )
++    products.update_product(
++        admin_ctx, carnet.id, product_input("X", nom_commercial="Carnet", suivi_lot=False)
++    )
++    lots.receive_stock(
++        admin_ctx,
++        product_id=carnet.id,
++        supplier_id=supplier.id,
++        numero_lot="",
++        date_peremption="",
++        quantite=5,
++    )
++    with pytest.raises(BusinessRuleError, match="mode de suivi"):
++        products.update_product(
++            admin_ctx, carnet.id, product_input("X", nom_commercial="Carnet", suivi_lot=True)
++        )
++    # Les autres modifications restent possibles.
++    assert (
++        products.update_product(
++            admin_ctx,
++            carnet.id,
++            product_input("X", nom_commercial="Carnet", prix_vente=700, suivi_lot=False),
++        ).prix_vente
++        == 700
++    )
++
++
++def test_regular_products_are_unchanged(
++    lots: LotService, admin_ctx: UserContext, product, supplier
++) -> None:
++    assert product.suivi_lot is True
++    lot = lots.receive_stock(
++        admin_ctx,
++        product_id=product.id,
++        supplier_id=supplier.id,
++        numero_lot="L-9",
++        date_peremption="2030-05-05",
++        quantite=5,
++    )
++    assert lot.numero_lot == "L-9" and lot.date_peremption == "2030-05-05" and lot.product_suivi_lot
++
++
++# --- documents ---------------------------------------------------------------------------
++def _pdf_text(path) -> str:
++    """Texte d'un PDF (outil pdftotext si présent, sinon recherche brute dans les flux)."""
++    import shutil
++    import subprocess
++
++    if shutil.which("pdftotext"):
++        return subprocess.run(
++            ["pdftotext", "-layout", str(path), "-"], capture_output=True, text=True, check=True
++        ).stdout
++    pytest.skip("pdftotext indisponible")
++
++
++def test_receipt_and_invoice_show_acts_and_hide_lots_of_products_without_lot(
++    db: sqlite3.Connection,
++    clock: FakeClock,
++    sales: SaleService,
++    lots: LotService,
++    open_cash: UserContext,
++    admin_ctx: UserContext,
++    product,
++    supplier,
++    carnet,
++    consultation,
++    tmp_path,
++) -> None:
++    from app.services.invoices import InvoiceService
++
++    lots.receive_stock(
++        admin_ctx,
++        product_id=product.id,
++        supplier_id=supplier.id,
++        numero_lot="LOT-VISIBLE",
++        date_peremption="2030-05-05",
++        quantite=20,
++    )
++    lots.receive_stock(
++        admin_ctx,
++        product_id=carnet.id,
++        supplier_id=supplier.id,
++        numero_lot="",
++        date_peremption="",
++        quantite=20,
++    )
++    total = 3000 + 500 * 2 + product.prix_vente
++    result = sales.validate_sale(
++        open_cash,
++        token="d1",
++        items=[CartItem(product.id, 1), CartItem(carnet.id, 2)],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", total)],
++    )
++    docs = InvoiceService(db, tmp_path / "docs", clock)
++    receipt = _pdf_text(docs.generate_receipt(open_cash, result.sale.id))
++    invoice = _pdf_text(docs.generate_invoice(open_cash, result.sale.id)[1])
++    for text in (receipt, invoice):
++        assert "Consultation générale" in text and "Carnet de santé" in text
++        assert "LOT-VISIBLE" in text  # le produit suivi par lot garde son lot
++        assert "R-20" not in text and "9999" not in text  # jamais le lot interne ni sa péremption
++    assert "Consultation" in invoice and "3 000" in invoice.replace("\u202f", " ").replace(
++        "\xa0", " "
++    )
++
++
++def test_receipt_of_an_act_only_bill_is_generated(
++    db: sqlite3.Connection,
++    clock: FakeClock,
++    sales: SaleService,
++    open_cash: UserContext,
++    consultation,
++    tmp_path,
++) -> None:
++    from app.services.invoices import InvoiceService
++
++    result = sales.validate_sale(
++        open_cash,
++        token="d2",
++        items=[],
++        service_items=[ServiceItem(consultation.id)],
++        payments=[PaymentInput("ESPECES", 3000)],
++    )
++    docs = InvoiceService(db, tmp_path / "docs", clock)
++    assert docs.generate_receipt(open_cash, result.sale.id).exists()
++    assert docs.generate_invoice(open_cash, result.sale.id)[1].exists()
+diff -ruN a/tests/test_actes_ui.py b/tests/test_actes_ui.py
+--- a/tests/test_actes_ui.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_actes_ui.py	2026-12-03 14:36:27.753994452 +0000
+@@ -0,0 +1,209 @@
++"""Interface : catalogue d'actes, caisse avec actes, produits sans lot."""
++
++from __future__ import annotations
++
++import os
++import time
++from datetime import date, timedelta
++
++import pytest
++
++pytest.importorskip("PySide6")
++os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
++
++from PySide6.QtWidgets import QApplication, QInputDialog  # noqa: E402
++
++from app.core.config import Settings  # noqa: E402
++from app.core.database import connect, migrate  # noqa: E402
++from app.core.security import Permission, UserContext  # noqa: E402
++from app.core.sync_state import insert_row  # noqa: E402
++from app.services.actes import ServiceInput  # noqa: E402
++from app.services.products import ProductInput  # noqa: E402
++from app.services.sales import SaleResult  # noqa: E402
++from app.services.suppliers import SupplierInput  # noqa: E402
++from app.ui.cash_pages import CashPage  # noqa: E402
++from app.ui.lot_pages import LotReceivePage  # noqa: E402
++from app.ui.main_window import MainWindow  # noqa: E402
++from app.ui.product_pages import ProductFormPage  # noqa: E402
++from app.ui.service_pages import ServiceFormPage, ServicesPage  # noqa: E402
++
++
++@pytest.fixture(scope="module")
++def qapp():
++    app = QApplication.instance() or QApplication([])
++    yield app
++    app.processEvents()
++
++
++@pytest.fixture
++def window(tmp_path, monkeypatch, qapp):
++    """Fenêtre principale réelle, connectée en administrateur."""
++    monkeypatch.setenv("PHARMACIE_DATA_DIR", str(tmp_path / "data"))
++    monkeypatch.setenv("PHARMACIE_DOCUMENTS_DIR", str(tmp_path / "docs"))
++    settings = Settings.load()
++    settings.ensure_dirs()
++    conn = connect(settings.db_path)
++    migrate(conn)
++    uid = insert_row(
++        conn,
++        "users",
++        {"identifiant": "admin", "nom": "Admin", "prenom": "A", "password_hash": "h", "role_id": 1},
++    )
++    win = MainWindow(settings, conn)
++    win._ctx = UserContext(uid, "admin", "A Admin", "ADMIN", frozenset(p.value for p in Permission))
++    yield win
++    win.close()
++    deadline = time.monotonic() + 3
++    while win.sync_worker.is_running() and time.monotonic() < deadline:
++        time.sleep(0.02)
++    conn.close()
++    win.deleteLater()
++    qapp.processEvents()
++
++
++def _stock_a_product(win, name="Paracétamol", quantity=50):
++    ctx = win.ctx
++    product = win.products.create_product(ctx, ProductInput(nom_commercial=name, prix_vente=1000))
++    supplier = win.suppliers.create_supplier(ctx, SupplierInput(nom="Fournisseur"))
++    win.lots.receive_stock(
++        ctx,
++        product_id=product.id,
++        supplier_id=supplier.id,
++        numero_lot="L1",
++        date_peremption=(date.today() + timedelta(days=300)).isoformat(),
++        quantite=quantity,
++    )
++    return product, supplier
++
++
++# --- catalogue --------------------------------------------------------------------------
++def test_catalog_pages_create_edit_and_deactivate(window):
++    window.show_services()
++    assert isinstance(window._page, ServicesPage)
++    window.show_service_form(None)
++    form = window._page
++    assert isinstance(form, ServiceFormPage)
++    form.libelle.setText("Consultation générale")
++    form.departement.setCurrentIndex(form.departement.findData("CONSULTATION"))
++    form.prix.setValue(3000)
++    form._submit()
++    assert isinstance(window._page, ServicesPage) and window._page.table.rowCount() == 1
++    assert (
++        window._page.table.item(0, 2)
++        .text()
++        .replace("\u202f", " ")
++        .replace("\xa0", " ")
++        .startswith("3 000")
++    )
++
++    # Un libellé en double est refusé avec un message clair, la page reste ouverte.
++    window.show_service_form(None)
++    form = window._page
++    form.libelle.setText("consultation GÉNÉRALE")
++    form.prix.setValue(100)
++    form._submit()
++    assert "existe déjà" in form.error.text() and isinstance(window._page, ServiceFormPage)
++
++
++# --- caisse -----------------------------------------------------------------------------
++def test_cash_page_bills_products_and_acts_together(window, monkeypatch):
++    product, _ = _stock_a_product(window)
++    ctx = window.ctx
++    consult = window.service_catalog.create_service(
++        ctx, ServiceInput("Consultation", "CONSULTATION", 3000)
++    )
++    forfait = window.service_catalog.create_service(
++        ctx, ServiceInput("Accouchement normal", "MATERNITE", 50000, prix_modifiable=True)
++    )
++    window.cash.open_session(ctx, 0)
++    window.show_cash()
++    page = window._page
++    assert isinstance(page, CashPage) and not page.act_block.isHidden()
++
++    page.act_picker.setCurrentText(next(k for k, s in page._services.items() if s.id == consult.id))
++    page._add_act()
++    # Acte à prix libre : le prix est demandé à la caisse.
++    monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (65000, True)))
++    page.act_picker.setCurrentText(next(k for k, s in page._services.items() if s.id == forfait.id))
++    page._add_act()
++    page.results.selectRow(0)
++    page._add_selected("UNITE")
++
++    assert len(page.acts) == 2 and len(page.cart) == 1
++    assert page.cart_table.rowCount() == 3  # actes d'abord, puis produits
++    assert page.cart_table.item(0, 0).text() == "Consultation"
++    assert page.cart_table.item(2, 0).text() == "Paracétamol"
++    assert page._quote.net == 3000 + 65000 + 1000
++
++    # Gestes habituels du panier sur une ligne d'acte.
++    page.cart_table.selectRow(0)
++    page._change_qty(+1)
++    assert page.acts[0].quantite == 2 and page._quote.net == 6000 + 65000 + 1000
++    page._remove()
++    assert [a.service.id for a in page.acts] == [forfait.id]
++
++    shown: list[SaleResult] = []
++    monkeypatch.setattr(window, "show_sale_done", shown.append)
++    page.pay_amount.setValue(page._quote.net)
++    page._validate()
++    assert page.error.text() == ""
++    [result] = shown
++    assert len(result.service_lines) == 1 and len(result.lines) == 1
++    assert result.sale.montant_net == 65000 + 1000 and result.sale.reste == 0
++
++
++def test_cash_page_hides_the_acts_block_when_the_catalog_is_empty(window):
++    _stock_a_product(window)
++    window.cash.open_session(window.ctx, 0)
++    window.show_cash()
++    assert window._page.act_block.isHidden()
++
++
++def test_cash_page_refuses_an_empty_bill(window):
++    window.cash.open_session(window.ctx, 0)
++    window.show_cash()
++    assert not window._page.btn_validate.isEnabled()
++
++
++# --- produits sans lot -------------------------------------------------------------------
++def test_product_form_creates_a_product_without_lot(window):
++    window.show_product_form(None)
++    form = window._page
++    assert isinstance(form, ProductFormPage) and form.suivi_lot.isChecked()
++    form.nom.setText("Carnet de santé")
++    form.prix_vente.setValue(500)
++    form.suivi_lot.setChecked(False)
++    form._submit()
++    assert form.error.text() == ""
++    product = window.products.list_products(window.ctx)[0]
++    assert product.suivi_lot is False
++
++
++def test_reception_page_hides_lot_fields_for_a_product_without_lot(window):
++    ctx = window.ctx
++    carnet = window.products.create_product(
++        ctx, ProductInput(nom_commercial="Carnet", prix_vente=500, suivi_lot=False)
++    )
++    normal = window.products.create_product(
++        ctx, ProductInput(nom_commercial="Sirop", prix_vente=900)
++    )
++    window.suppliers.create_supplier(ctx, SupplierInput(nom="F"))
++    window.show_lot_receive()
++    page = window._page
++    assert isinstance(page, LotReceivePage)
++
++    def visible(widget):
++        return page.form.isRowVisible(widget)
++
++    page.product.setCurrentIndex(page.product.findData(normal.id))
++    assert visible(page.numero) and visible(page.peremption)
++    page.product.setCurrentIndex(page.product.findData(carnet.id))
++    assert not visible(page.numero) and not visible(page.peremption) and not visible(page.fab_date)
++    assert "sans lot" in page.hint.text()
++
++    page.supplier.setCurrentIndex(0)
++    page.quantite.setValue(25)
++    page._submit()
++    assert page.error.text() == ""
++    [lot] = window.lots.list_lots(ctx, product_id=carnet.id)
++    assert lot.quantite_disponible == 25 and lot.product_suivi_lot is False
+diff -ruN a/tests/test_sync_outbox.py b/tests/test_sync_outbox.py
+--- a/tests/test_sync_outbox.py	2026-12-03 14:36:27.765463868 +0000
++++ b/tests/test_sync_outbox.py	2026-12-03 14:36:27.764467419 +0000
+@@ -13,16 +13,16 @@
+ from app.core.sync_spec import SNAPSHOT_ORDER
+ from app.core.sync_state import (
+     SyncError,
+-    applying_remote,
+     allocate_id,
++    applying_remote,
+     enroll_device,
+     insert_row,
+     pending_count,
+     status,
+ )
++from app.services.cash import CashService
+ from app.services.lots import LotService
+ from app.services.sales import CartItem, SaleService
+-from app.services.cash import CashService
+ 
+ 
+ def _seed(conn) -> UserContext:
+@@ -229,25 +229,29 @@
+         enroll_device(conn, "clinique-1", "CLINIQUE")
+ 
+ 
+-def test_migrations_0005_and_0006_apply_on_a_database_at_version_4(tmp_path):
++def test_later_migrations_apply_on_a_database_at_version_4(tmp_path):
+     old = tmp_path / "migrations_v4"
+     old.mkdir()
+     for path in MIGRATIONS_DIR.glob("000[1-4]_*.sql"):
+         shutil.copy(path, old / path.name)
+     c = connect(tmp_path / "existing.db")
+     assert migrate(c, old) == [1, 2, 3, 4]
+-    ctx = _seed(c)
+-    LotService(c).receive_stock(
+-        ctx,
+-        product_id=1,
+-        supplier_id=1,
+-        numero_lot="L1",
+-        date_peremption=_peremption(),
+-        quantite=10,
++    _seed(c)
++    # Données écrites par l'ancienne version (avant `suivi_lot`) : on les crée en SQL direct.
++    c.execute(
++        "INSERT INTO lots (product_id, supplier_id, numero_lot, date_reception, date_peremption, "
++        "quantite_recue) VALUES (1, 1, 'L1', date('now'), ?, 10)",
++        (_peremption(),),
++    )
++    c.execute(
++        "INSERT INTO stock_movements (type, product_id, lot_id, quantite_signee, user_id) "
++        "VALUES ('STOCK_INITIAL', 1, 1, 10, 1)"
+     )
+-    assert migrate(c) == [5, 6]  # mise à jour d'une base existante
++    assert migrate(c) == [5, 6, 7, 8]  # mise à jour d'une base existante
+     assert c.execute("SELECT COUNT(*) FROM lots").fetchone()[0] == 1
+     assert c.execute("SELECT quantite_disponible FROM lots").fetchone()[0] == 10
++    # Les produits existants restent suivis par lot, comme avant la migration.
++    assert c.execute("SELECT suivi_lot FROM products").fetchone()[0] == 1
+     assert pending_count(c) == 0
+ 
+ 
+@@ -255,3 +259,33 @@
+     from tools.gen_sync_sql import TARGET, generate
+ 
+     assert TARGET.read_text(encoding="utf-8") == generate()
++
++
++def test_upgrading_a_station_that_already_synchronizes(tmp_path):
++    """Cas réel : poste déjà rattaché au serveur (migrations 1 à 6) qui reçoit les migrations 7
++    et 8. La capture continue, `suivi_lot` part désormais avec les produits et les nouvelles
++    tables (actes) sont capturées."""
++    old = tmp_path / "migrations_v6"
++    old.mkdir()
++    for path in MIGRATIONS_DIR.glob("000[1-6]_*.sql"):
++        shutil.copy(path, old / path.name)
++    c = connect(tmp_path / "synced.db")
++    assert migrate(c, old) == [1, 2, 3, 4, 5, 6]
++    _seed(c)
++    enroll_device(c, "clinique-1", "CLINIQUE")
++    c.execute("UPDATE sync_outbox SET sent_at = '2026-01-01T00:00:00Z'")  # file déjà envoyée
++
++    assert migrate(c) == [7, 8]
++
++    c.execute("UPDATE products SET prix_vente = 123 WHERE id = 1")
++    c.execute(
++        "INSERT INTO services (libelle, departement, prix) VALUES ('Consultation', 'CONSULTATION', 3000)"
++    )
++    pending = {
++        (r["table_name"], r["op"]): json.loads(r["payload"])
++        for r in c.execute("SELECT * FROM sync_outbox WHERE sent_at IS NULL")
++    }
++    assert pending[("products", "U")]["suivi_lot"] == 1
++    assert pending[("products", "U")]["prix_vente"] == 123
++    assert pending[("services", "I")]["libelle"] == "Consultation"
++    assert status(c).enabled and status(c).role == "CLINIQUE"
+diff -ruN a/tests/test_sync_scenarios.py b/tests/test_sync_scenarios.py
+--- a/tests/test_sync_scenarios.py	2026-12-03 14:36:27.770513990 +0000
++++ b/tests/test_sync_scenarios.py	2026-12-03 14:36:27.769434550 +0000
+@@ -19,11 +19,12 @@
+     requeue_push_rejects,
+ )
+ from app.repositories import StatsRepository  # noqa: E402
++from app.services.actes import ServiceCatalog, ServiceInput  # noqa: E402
+ from app.services.cash import CashService  # noqa: E402
+ from app.services.invoices import InvoiceService  # noqa: E402
+ from app.services.lots import LotService  # noqa: E402
+ from app.services.products import ProductInput, ProductService  # noqa: E402
+-from app.services.sales import CartItem, PaymentInput, SaleService  # noqa: E402
++from app.services.sales import CartItem, PaymentInput, SaleService, ServiceItem  # noqa: E402
+ from app.services.suppliers import SupplierInput, SupplierService  # noqa: E402
+ from tests.test_sync_engine import (  # noqa: E402
+     FAR,
+@@ -305,3 +306,62 @@
+     )
+     everyone(admin_engine, clinic_engine)
+     assert list_rejects(admin) == [] and list_rejects(clinic) == []
++
++
++def test_acts_and_products_without_lot_travel_between_stations(stations):
++    admin, admin_engine, clinic, clinic_engine = stations
++    actx, admin_id, pharm_id, product, supplier, _ = prepare_catalog(admin)
++    # L'admin prépare le catalogue d'actes et un carnet sans lot.
++    catalog = ServiceCatalog(admin)
++    consult = catalog.create_service(
++        actx, ServiceInput("Consultation générale", "CONSULTATION", 3000)
++    )
++    forfait = catalog.create_service(
++        actx, ServiceInput("Accouchement normal", "MATERNITE", 50000, prix_modifiable=True)
++    )
++    carnet = ProductService(admin).create_product(
++        actx, ProductInput(nom_commercial="Carnet de santé", prix_vente=500, suivi_lot=False)
++    )
++    LotService(admin).receive_stock(
++        actx,
++        product_id=carnet.id,
++        supplier_id=supplier.id,
++        numero_lot="",
++        date_peremption="",
++        quantite=40,
++    )
++    everyone(admin_engine, clinic_engine)
++
++    # La clinique facture produit + carnet + consultation + accouchement (prix saisi), payé en partie.
++    pctx = context(pharm_id, "PHARMACIEN")
++    CashService(clinic).open_session(pctx, 0)
++    total = 1 * product.prix_vente + 2 * 500 + 3000 + 65000
++    SaleService(clinic).validate_sale(
++        pctx,
++        token="m1",
++        items=[CartItem(product.id, 1), CartItem(carnet.id, 2)],
++        service_items=[ServiceItem(consult.id), ServiceItem(forfait.id, prix_unitaire=65000)],
++        payments=[PaymentInput("ESPECES", 40000)],
++        client_nom="Mme Ndi",
++    )
++    everyone(clinic_engine, admin_engine)
++
++    assert list_rejects(admin) == [] and list_rejects(clinic) == []
++    assert sql("SELECT COUNT(*) AS n FROM change_log WHERE status = 'REJECTED'")[0]["n"] == 0
++    assert_same_data(clinic, admin)
++    assert admin.execute("SELECT COUNT(*) FROM sale_service_lines").fetchone()[0] == 2
++    assert [r[0] for r in admin.execute("SELECT suivi_lot FROM products ORDER BY id")] == [1, 0]
++    assert stock_of(admin, carnet.id) == stock_of(clinic, carnet.id) == 38
++    assert (
++        StatsRepository(admin).receivables()
++        == StatsRepository(clinic).receivables()
++        == (1, total - 40000)
++    )
++    for table in ("services", "sale_service_lines"):
++        assert sql(f'SELECT COUNT(*) AS n FROM "{table}"')[0]["n"] == len(rows(clinic, table)) > 0
++
++
++def stock_of(conn, product_id):
++    return conn.execute(
++        "SELECT SUM(quantite_disponible) FROM lots WHERE product_id = ?", (product_id,)
++    ).fetchone()[0]
+diff -ruN a/tests/test_sync_server.py b/tests/test_sync_server.py
+--- a/tests/test_sync_server.py	2026-12-03 14:36:27.775518249 +0000
++++ b/tests/test_sync_server.py	2026-12-03 14:36:27.774512287 +0000
+@@ -15,6 +15,10 @@
+ pgserver = pytest.importorskip("pgserver")
+ 
+ from fastapi.testclient import TestClient  # noqa: E402
++from sync_server import db as server_db  # noqa: E402
++from sync_server.api import app  # noqa: E402
++from sync_server.migrate import init_db  # noqa: E402
++from sync_server.security import hash_token, new_token  # noqa: E402
+ 
+ from app.core.database import connect, migrate  # noqa: E402
+ from app.core.security import Permission, UserContext  # noqa: E402
+@@ -23,10 +27,6 @@
+ from app.services.cash import CashService  # noqa: E402
+ from app.services.lots import LotService  # noqa: E402
+ from app.services.sales import CartItem, SaleService  # noqa: E402
+-from sync_server import db as server_db  # noqa: E402
+-from sync_server.api import app  # noqa: E402
+-from sync_server.migrate import init_db  # noqa: E402
+-from sync_server.security import hash_token, new_token  # noqa: E402
+ 
+ 
+ # --- infrastructure ---------------------------------------------------------------------
+@@ -347,3 +347,26 @@
+ 
+     assert TARGET.read_text(encoding="utf-8") == generate()
+     assert SEED_TARGET.read_text(encoding="utf-8") == generate_seed()
++
++
++def test_server_schema_matches_the_station_schema(srv):
++    """Garde-fou : toute colonne ou table ajoutée côté poste doit avoir sa migration serveur.
++    Sans cela, le serveur refuserait les changements concernés (colonne inconnue)."""
++    from app.core.database import connect, migrate
++    from app.core.sync_spec import SYNC_TABLES, synced_columns
++
++    station = connect(":memory:")
++    migrate(station)
++    for table in SYNC_TABLES:
++        local = set(
++            synced_columns(table, [r[1] for r in station.execute(f"PRAGMA table_info({table})")])
++        )
++        remote = {
++            r["column_name"]
++            for r in sql(
++                "SELECT column_name FROM information_schema.columns "
++                "WHERE table_schema = 'public' AND table_name = %s",
++                (table,),
++            )
++        }
++        assert local == remote, f"{table} : poste {sorted(local ^ remote)} diffère du serveur"
+diff -ruN a/tools/gen_pg_schema.py b/tools/gen_pg_schema.py
+--- a/tools/gen_pg_schema.py	2026-12-03 14:36:27.784756353 +0000
++++ b/tools/gen_pg_schema.py	2026-12-03 14:36:27.783775393 +0000
+@@ -21,12 +21,19 @@
+ from pathlib import Path
+ 
+ from app.core.database import discover
+-from app.core.sync_spec import SNAPSHOT_ORDER, SYNC_TABLES, synced_columns
++from app.core.sync_spec import (
++    SNAPSHOT_ORDER_0005,
++    SYNC_TABLES,
++    SYNC_TABLES_0008,
++    synced_columns,
++)
+ 
+ SQL_DIR = Path(__file__).resolve().parents[1] / "server" / "sync_server" / "sql"
+ TARGET = SQL_DIR / "0002_mirror.sql"
+ SEED_TARGET = SQL_DIR / "0003_seed.sql"
++DELTA_TARGET = SQL_DIR / "0004_actes.sql"
+ BASE_VERSIONS = {1, 2, 3, 4}
++VERSIONS_0004 = {1, 2, 3, 4, 5, 6, 7}
+ 
+ HEADER = """\
+ -- Schéma miroir PostgreSQL des tables synchronisées.
+@@ -80,7 +87,25 @@
+     for migration in discover():
+         if migration.version in BASE_VERSIONS:
+             conn.executescript(migration.sql)
+-    return HEADER + "\n".join(_table_ddl(conn, t) for t in SNAPSHOT_ORDER)
++    return HEADER + "\n".join(_table_ddl(conn, t) for t in SNAPSHOT_ORDER_0005)
++
++
++DELTA_HEADER = """\
++-- Actes et produits sans lot (migration 0007 des postes) : tables et colonne ajoutées au miroir.
++-- FICHIER GÉNÉRÉ par `python -m tools.gen_pg_schema` : ne pas modifier à la main.
++-- Le miroir 0002 est déjà déployé : on ne le modifie jamais, on ajoute une migration.
++
++ALTER TABLE "products" ADD COLUMN "suivi_lot" BIGINT NOT NULL DEFAULT 1;
++
++"""
++
++
++def generate_delta() -> str:
++    conn = sqlite3.connect(":memory:")
++    for migration in discover():
++        if migration.version in VERSIONS_0004:
++            conn.executescript(migration.sql)
++    return DELTA_HEADER + "\n".join(_table_ddl(conn, t) for t in SYNC_TABLES_0008)
+ 
+ 
+ def _literal(value: object) -> str:
+@@ -106,7 +131,7 @@
+         if migration.version in BASE_VERSIONS:
+             conn.executescript(migration.sql)
+     parts = [SEED_HEADER]
+-    for table in SNAPSHOT_ORDER:
++    for table in SNAPSHOT_ORDER_0005:
+         info = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+         columns = synced_columns(table, info)
+         rows = conn.execute(f"SELECT {', '.join(columns)} FROM {table} ORDER BY id").fetchall()
+@@ -121,7 +146,11 @@
+ 
+ 
+ def main() -> int:
+-    targets = ((TARGET, generate()), (SEED_TARGET, generate_seed()))
++    targets = (
++        (TARGET, generate()),
++        (SEED_TARGET, generate_seed()),
++        (DELTA_TARGET, generate_delta()),
++    )
+     if "--check" in sys.argv:
+         stale = [
+             t.name for t, sql in targets if not t.exists() or t.read_text(encoding="utf-8") != sql
+diff -ruN a/tools/gen_sync_sql.py b/tools/gen_sync_sql.py
+--- a/tools/gen_sync_sql.py	2026-12-03 14:36:27.789926284 +0000
++++ b/tools/gen_sync_sql.py	2026-12-03 14:36:27.788847770 +0000
+@@ -19,12 +19,28 @@
+ from app.core.sync_spec import (
+     APPEND_ONLY,
+     DELETABLE,
+-    SYNC_TABLES,
++    SYNC_TABLES_0005,
++    SYNC_TABLES_0008,
+     synced_columns,
+ )
+ 
+ TARGET = MIGRATIONS_DIR / "0005_sync.sql"
++TARGET_0008 = MIGRATIONS_DIR / "0008_sync_actes.sql"
+ BASE_VERSIONS = {1, 2, 3, 4}
++VERSIONS_0008 = {1, 2, 3, 4, 5, 6, 7}
++
++HEADER_0008 = """\
++-- Migration 0008 : synchronisation des actes et des produits sans lot.
++-- FICHIER GÉNÉRÉ par `python -m tools.gen_sync_sql` : ne pas modifier à la main.
++--
++-- * `products` a gagné la colonne `suivi_lot` (migration 0007) : ses triggers de capture sont
++--   recréés pour l'inclure dans ce qui est envoyé.
++-- * `services` et `sale_service_lines` rejoignent la synchronisation.
++
++DROP TRIGGER sync_products_ai;
++DROP TRIGGER sync_products_au;
++
++"""
+ 
+ HEADER = """\
+ -- Migration 0005 : préparation de la synchronisation (poste local -> serveur).
+@@ -104,31 +120,49 @@
+     return "\n".join(out)
+ 
+ 
+-def generate() -> str:
++def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
++    columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
++    if not columns:
++        raise SystemExit(f"Table inconnue : {table}")
++    return synced_columns(table, columns)
++
++
++def _schema(versions: set[int]) -> sqlite3.Connection:
+     conn = sqlite3.connect(":memory:")
+     for migration in discover():
+-        if migration.version in BASE_VERSIONS:
++        if migration.version in versions:
+             conn.executescript(migration.sql)
++    return conn
++
++
++def generate() -> str:
++    conn = _schema(BASE_VERSIONS)
+     parts = [HEADER]
+-    for table in SYNC_TABLES:
+-        all_columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+-        if not all_columns:
+-            raise SystemExit(f"Table inconnue : {table}")
+-        parts.append(_triggers(table, synced_columns(table, all_columns)))
++    for table in SYNC_TABLES_0005:
++        parts.append(_triggers(table, _columns(conn, table)))
++    return "\n".join(parts)
++
++
++def generate_0008() -> str:
++    conn = _schema(VERSIONS_0008)
++    parts = [HEADER_0008]
++    for table in ("products", *SYNC_TABLES_0008):
++        parts.append(_triggers(table, _columns(conn, table)))
+     return "\n".join(parts)
+ 
+ 
+ def main() -> int:
+-    sql = generate()
++    targets = ((TARGET, generate()), (TARGET_0008, generate_0008()))
+     if "--check" in sys.argv:
+-        current = TARGET.read_text(encoding="utf-8") if TARGET.exists() else ""
+-        if current != sql:
+-            print("0005_sync.sql n'est plus à jour : relancez `python -m tools.gen_sync_sql`.")
++        stale = [t.name for t, sql in targets if not t.exists() or t.read_text(encoding="utf-8") != sql]
++        if stale:
++            print(f"{', '.join(stale)} : plus à jour, relancez `python -m tools.gen_sync_sql`.")
+             return 1
+-        print("0005_sync.sql est à jour.")
++        print("Migrations de synchronisation à jour.")
+         return 0
+-    Path(TARGET).write_text(sql, encoding="utf-8", newline="\n")
+-    print(f"Écrit : {TARGET}")
++    for target, sql in targets:
++        Path(target).write_text(sql, encoding="utf-8", newline="\n")
++        print(f"Écrit : {target}")
+     return 0
+ 
+ 

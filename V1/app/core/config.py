@@ -29,6 +29,15 @@ def _app_base_dir() -> Path:
 
 BASE_DIR = _app_base_dir()
 
+def resource_path(relative_path: str) -> Path:
+    """Résout le chemin d'une ressource embarquée ou du projet."""
+    if FROZEN:
+        base_path = Path(sys._MEIPASS)
+    else:
+        base_path = Path(__file__).resolve().parents[2]
+
+    return base_path / relative_path
+
 
 @dataclass(frozen=True)
 class Settings:

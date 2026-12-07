@@ -8,7 +8,10 @@ import sys
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from app.core.config import Settings, configure_logging
+from PySide6.QtGui import QIcon
+from pathlib import Path
+
+from app.core.config import configure_logging, resource_path, Settings
 from app.core.database import MigrationError, connect, migrate
 from app.services.app_settings import AppSettingsService
 from app.ui.main_window import MainWindow
@@ -24,6 +27,9 @@ def main() -> int:
 
     qt_app = QApplication(sys.argv)
     apply_theme(qt_app)
+    # Définition de l'icône
+    icon = QIcon(str(resource_path("assets/icon.ico")))
+    qt_app.setWindowIcon(icon)
 
     conn = connect(settings.db_path)
     try:
@@ -41,7 +47,9 @@ def main() -> int:
     settings.ensure_dirs()
 
     window = MainWindow(settings, conn)
+    window.setWindowIcon(icon)
     window.show()
+
     code = qt_app.exec()
     conn.close()
     return code

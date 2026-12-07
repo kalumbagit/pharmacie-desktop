@@ -1,0 +1,19 @@
+--- app/repositories.py	2026-11-24 23:05:04.572435948 +0000
++++ app/repositories.py	2026-11-24 23:05:04.573533325 +0000
+@@ -743,7 +744,7 @@
+ _LINE_SELECT = (
+     "SELECT sl.*, p.code AS product_code, "
+     "p.nom_commercial AS product_nom, "
+-    "l.numero_lot AS numero_lot, "
++    "l.numero_lot AS numero_lot, l.date_peremption AS date_peremption, "
+     "CASE sl.conditionnement WHEN 'SOUS_UNITE' "
+     "THEN p.sous_unite ELSE p.unite_vente END AS unite "
+     "FROM sale_lines sl "
+@@ -807,6 +808,7 @@
+             cout_total=row["cout_total"],
+             remise=row["remise"],
+             montant_ligne=row["montant_ligne"],
++            date_peremption=row["date_peremption"],
+         )
+ 
+     @staticmethod

@@ -1,0 +1,383 @@
+diff -ruN a/app/repositories.py b/app/repositories.py
+--- a/app/repositories.py	2026-11-24 23:05:04.572435948 +0000
++++ b/app/repositories.py	2026-11-24 23:05:04.573533325 +0000
+@@ -7,6 +7,7 @@
+ import sqlite3
+ from typing import Any
+ 
++from app.core.sync_state import insert_row
+ from app.models import (CashSession, Invoice, Lot, Payment, PaymentMethod, Product, Role, Sale,
+     SaleLine, StockMovement, Supplier, SupplierMovement, User)
+ 
+@@ -25,10 +26,16 @@
+         details: dict[str, Any] | None = None,
+     ) -> None:
+         payload = json.dumps(details, ensure_ascii=False) if details else None
+-        self._conn.execute(
+-            "INSERT INTO audit_log (user_id, action, entity_type, entity_id, details_json) "
+-            "VALUES (?, ?, ?, ?, ?)",
+-            (user_id, action, entity_type, entity_id, payload),
++        insert_row(
++            self._conn,
++            "audit_log",
++            {
++                "user_id": user_id,
++                "action": action,
++                "entity_type": entity_type,
++                "entity_id": entity_id,
++                "details_json": payload,
++            },
+         )
+ 
+ 
+@@ -109,20 +116,19 @@
+         must_change_password: bool,
+         created_by: int | None,
+     ) -> int:
+-        cursor = self._conn.execute(
+-            "INSERT INTO users (identifiant, nom, prenom, password_hash, role_id, "
+-            "must_change_password, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+-            (
+-                identifiant,
+-                nom,
+-                prenom,
+-                password_hash,
+-                role_id,
+-                int(must_change_password),
+-                created_by,
+-            ),
++        return insert_row(
++            self._conn,
++            "users",
++            {
++                "identifiant": identifiant,
++                "nom": nom,
++                "prenom": prenom,
++                "password_hash": password_hash,
++                "role_id": role_id,
++                "must_change_password": int(must_change_password),
++                "created_by": created_by,
++            },
+         )
+-        return int(cursor.lastrowid or 0)
+ 
+     def update_profile(self, user_id: int, nom: str, prenom: str, role_id: int) -> None:
+         self._conn.execute(
+@@ -211,8 +217,7 @@
+         row = self._conn.execute(f"SELECT id FROM {self._table} WHERE nom = ?", (nom,)).fetchone()
+         if row:
+             return int(row["id"])
+-        cursor = self._conn.execute(f"INSERT INTO {self._table} (nom) VALUES (?)", (nom,))
+-        return int(cursor.lastrowid or 0)
++        return insert_row(self._conn, self._table, {"nom": nom})
+ 
+ 
+ _PRODUCT_SELECT = (
+@@ -280,12 +285,7 @@
+ 
+     def insert(self, values: dict[str, Any], created_by: int) -> int:
+         data = {**values, "created_by": created_by}
+-        columns = ", ".join(data)
+-        marks = ", ".join("?" for _ in data)
+-        cursor = self._conn.execute(
+-            f"INSERT INTO products ({columns}) VALUES ({marks})", tuple(data.values())
+-        )
+-        return int(cursor.lastrowid or 0)
++        return insert_row(self._conn, "products", data)
+ 
+     def update(self, product_id: int, values: dict[str, Any]) -> None:
+         assignments = ", ".join(f"{column} = ?" for column in values)
+@@ -365,11 +365,11 @@
+         return self._to_supplier(row) if row else None
+ 
+     def insert(self, nom: str, telephone: str | None, adresse: str | None, created_by: int) -> int:
+-        cursor = self._conn.execute(
+-            "INSERT INTO suppliers (nom, telephone, adresse, created_by) VALUES (?, ?, ?, ?)",
+-            (nom, telephone, adresse, created_by),
++        return insert_row(
++            self._conn,
++            "suppliers",
++            {"nom": nom, "telephone": telephone, "adresse": adresse, "created_by": created_by},
+         )
+-        return int(cursor.lastrowid or 0)
+ 
+     def update(
+         self, supplier_id: int, nom: str, telephone: str | None, adresse: str | None
+@@ -472,12 +472,7 @@
+ 
+     def insert(self, values: dict[str, Any], created_by: int) -> int:
+         data = {**values, "created_by": created_by}
+-        columns = ", ".join(data)
+-        marks = ", ".join("?" for _ in data)
+-        cursor = self._conn.execute(
+-            f"INSERT INTO lots ({columns}) VALUES ({marks})", tuple(data.values())
+-        )
+-        return int(cursor.lastrowid or 0)
++        return insert_row(self._conn, "lots", data)
+ 
+     def add_received(self, lot_id: int, quantite_base: int, prix_achat_total: int = 0) -> None:
+         """Cumule la quantité reçue ET le coût d'achat total d'un lot existant."""
+@@ -531,13 +526,20 @@
+         ref_id: int | None = None,
+     ) -> int:
+         """Insère un mouvement ; le trigger met à jour la quantité du lot."""
+-        cursor = self._conn.execute(
+-            "INSERT INTO stock_movements "
+-            "(type, product_id, lot_id, quantite_signee, user_id, motif, ref_type, ref_id) "
+-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+-            (type, product_id, lot_id, quantite_signee, user_id, motif, ref_type, ref_id),
++        return insert_row(
++            self._conn,
++            "stock_movements",
++            {
++                "type": type,
++                "product_id": product_id,
++                "lot_id": lot_id,
++                "quantite_signee": quantite_signee,
++                "user_id": user_id,
++                "motif": motif,
++                "ref_type": ref_type,
++                "ref_id": ref_id,
++            },
+         )
+-        return int(cursor.lastrowid or 0)
+ 
+     def list_for_lot(self, lot_id: int) -> list[StockMovement]:
+         rows = self._conn.execute(
+@@ -689,12 +691,11 @@
+         return self._to_session(row) if row else None
+ 
+     def insert(self, user_id: int, ouverte_le: str, fond: int) -> int:
+-        cursor = self._conn.execute(
+-            "INSERT INTO cash_sessions (user_id, ouverte_le, fond_ouverture) "
+-            "VALUES (?, ?, ?)",
+-            (user_id, ouverte_le, fond),
++        return insert_row(
++            self._conn,
++            "cash_sessions",
++            {"user_id": user_id, "ouverte_le": ouverte_le, "fond_ouverture": fond},
+         )
+-        return int(cursor.lastrowid or 0)
+ 
+     def close(
+         self,
+@@ -742,7 +743,7 @@
+ _LINE_SELECT = (
+     "SELECT sl.*, p.code AS product_code, "
+     "p.nom_commercial AS product_nom, "
+-    "l.numero_lot AS numero_lot, "
++    "l.numero_lot AS numero_lot, l.date_peremption AS date_peremption, "
+     "CASE sl.conditionnement WHEN 'SOUS_UNITE' "
+     "THEN p.sous_unite ELSE p.unite_vente END AS unite "
+     "FROM sale_lines sl "
+@@ -806,6 +807,7 @@
+             cout_total=row["cout_total"],
+             remise=row["remise"],
+             montant_ligne=row["montant_ligne"],
++            date_peremption=row["date_peremption"],
+         )
+ 
+     @staticmethod
+@@ -828,22 +830,10 @@
+     # --- ventes --------------------------------------------------------------------
+ 
+     def insert_sale(self, values: dict[str, Any]) -> int:
+-        columns = ", ".join(values)
+-        marks = ", ".join("?" for _ in values)
+-        cursor = self._conn.execute(
+-            f"INSERT INTO sales ({columns}) VALUES ({marks})",
+-            tuple(values.values()),
+-        )
+-        return int(cursor.lastrowid or 0)
++        return insert_row(self._conn, "sales", values)
+ 
+     def insert_line(self, values: dict[str, Any]) -> int:
+-        columns = ", ".join(values)
+-        marks = ", ".join("?" for _ in values)
+-        cursor = self._conn.execute(
+-            f"INSERT INTO sale_lines ({columns}) VALUES ({marks})",
+-            tuple(values.values()),
+-        )
+-        return int(cursor.lastrowid or 0)
++        return insert_row(self._conn, "sale_lines", values)
+ 
+     def get(self, sale_id: int) -> Sale | None:
+         row = self._conn.execute(
+@@ -907,13 +897,7 @@
+     # --- paiements -----------------------------------------------------------------
+ 
+     def insert_payment(self, values: dict[str, Any]) -> int:
+-        columns = ", ".join(values)
+-        marks = ", ".join("?" for _ in values)
+-        cursor = self._conn.execute(
+-            f"INSERT INTO payments ({columns}) VALUES ({marks})",
+-            tuple(values.values()),
+-        )
+-        return int(cursor.lastrowid or 0)
++        return insert_row(self._conn, "payments", values)
+ 
+     def payments(self, sale_id: int) -> list[Payment]:
+         rows = self._conn.execute(
+@@ -965,12 +949,18 @@
+         client_nom: str | None,
+         client_telephone: str | None,
+     ) -> int:
+-        cursor = self._conn.execute(
+-            "INSERT INTO invoices (numero_facture, sale_id, emise_le, emise_par, "
+-            "client_nom, client_telephone) VALUES (?, ?, ?, ?, ?, ?)",
+-            (numero, sale_id, emise_le, emise_par, client_nom, client_telephone),
++        return insert_row(
++            self._conn,
++            "invoices",
++            {
++                "numero_facture": numero,
++                "sale_id": sale_id,
++                "emise_le": emise_le,
++                "emise_par": emise_par,
++                "client_nom": client_nom,
++                "client_telephone": client_telephone,
++            },
+         )
+-        return int(cursor.lastrowid or 0)
+ 
+     def set_invoice_pdf(self, invoice_id: int, path: str) -> None:
+         self._conn.execute(
+diff -ruN a/app/ui/auth_pages.py b/app/ui/auth_pages.py
+--- a/app/ui/auth_pages.py	2026-11-24 23:05:04.582878237 +0000
++++ b/app/ui/auth_pages.py	2026-11-24 23:05:04.583934119 +0000
+@@ -38,7 +38,11 @@
+         button = make_button("Créer le compte")
+         button.clicked.connect(self._submit)
+         self.confirm.returnPressed.connect(self._submit)
+-        self.add_buttons(button)
++        # Poste supplémentaire (ex. administrateur à distance) : on récupère les comptes et les
++        # données depuis le serveur au lieu de créer un nouveau compte ici.
++        attach = make_button("Rattacher à un serveur existant", "secondary")
++        attach.clicked.connect(lambda _checked=False: win.show_sync_connect(first_run=True))
++        self.add_buttons(attach, button)
+         self.identifiant.setFocus()
+ 
+     def _submit(self) -> None:
+diff -ruN a/app/ui/main_window.py b/app/ui/main_window.py
+--- a/app/ui/main_window.py	2026-11-24 23:05:04.578001102 +0000
++++ b/app/ui/main_window.py	2026-11-24 23:05:04.579196030 +0000
+@@ -10,10 +10,11 @@
+ import sqlite3
+ from collections.abc import Callable
+ 
+-from PySide6.QtCore import Qt
++from PySide6.QtCore import Qt, QThread, Signal
+ from PySide6.QtWidgets import (
+     QFrame,
+     QHBoxLayout,
++    QLabel,
+     QMainWindow,
+     QPushButton,
+     QVBoxLayout,
+@@ -50,11 +51,16 @@
+ from app.ui.sales_pages import SaleDetailPage, SalesPage
+ from app.ui.settings_page import SettingsPage
+ from app.ui.supplier_pages import SupplierFormPage, SuppliersPage
++from app.ui.sync_pages import SyncConnectPage, SyncPage, describe
++from app.ui.sync_worker import DISABLED, SyncWorker
+ from app.ui.theme import make_label
+ from app.ui.user_pages import TempPasswordPage, UserFormPage, UsersPage
+ 
+ 
+ class MainWindow(QMainWindow):
++    # Relais de la fin d'un cycle de synchronisation (émis depuis le thread de synchronisation).
++    sync_cycle_done = Signal(bool, str)
++
+     def __init__(self, settings: Settings, conn: sqlite3.Connection) -> None:
+         super().__init__()
+         self.settings = settings
+@@ -104,8 +110,57 @@
+         self.setCentralWidget(central)
+         self.sidebar.hide()
+ 
++        self._start_sync_worker()
+         self.start()
+ 
++    # --- synchronisation -----------------------------------------------------------
++
++    def _start_sync_worker(self) -> None:
++        """Thread de synchronisation (connexion SQLite propre). Sans effet tant que le poste
++        n'est pas rattaché à un serveur."""
++        self.sync_state: tuple[str, int, str] = (DISABLED, 0, "")
++        self.sync_label: QLabel | None = None
++        self._sync_thread = QThread(self)
++        self.sync_worker = SyncWorker(self.settings.db_path)
++        self.sync_worker.moveToThread(self._sync_thread)
++        self._sync_thread.started.connect(self.sync_worker.run)
++        self.sync_worker.finished.connect(self._sync_thread.quit)
++        self.sync_worker.status_changed.connect(self._on_sync_status)
++        self.sync_worker.cycle_done.connect(self.sync_cycle_done)
++        self.sync_worker.data_received.connect(self._on_sync_data)
++        self._sync_thread.start()
++
++    def request_sync(self) -> None:
++        self.sync_worker.sync_now()
++
++    def _on_sync_status(self, state: str, pending: int, detail: str) -> None:
++        self.sync_state = (state, pending, detail)
++        self._refresh_sync_label()
++
++    def _on_sync_data(self) -> None:
++        """Des données d'un autre poste viennent d'être appliquées : on rafraîchit l'accueil.
++        Les autres pages (formulaires en cours de saisie) ne sont jamais rechargées d'office."""
++        if isinstance(self._page, HomePage) and self._ctx is not None:
++            self.show_home()
++
++    def _refresh_sync_label(self) -> None:
++        label = self.sync_label
++        if label is None:
++            return
++        state, pending, detail = self.sync_state
++        if state == DISABLED:
++            label.hide()
++            return
++        label.setText("⟳ " + describe(state, pending))
++        label.setToolTip(detail)
++        label.show()
++
++    def closeEvent(self, event) -> None:  # noqa: N802 (nom imposé par Qt)
++        self.sync_worker.stop()
++        self._sync_thread.quit()
++        self._sync_thread.wait(5000)
++        super().closeEvent(event)
++
+     # --- état de session -----------------------------------------------------------
+ 
+     @property
+@@ -297,6 +352,14 @@
+         self._set_active("settings")
+         self.navigate(SettingsPage(self))
+ 
++    def show_sync(self) -> None:
++        self._set_active("sync")
++        self.navigate(SyncPage(self))
++
++    def show_sync_connect(self, first_run: bool = False) -> None:
++        self._set_active("sync")
++        self.navigate(SyncConnectPage(self, first_run))
++
+     def show_change_password(self, forced: bool = False) -> None:
+         self._set_active("")
+         self.navigate(ChangePasswordPage(self, forced))
+@@ -350,11 +413,16 @@
+ 
+         if ctx.has(Permission.SETTINGS_EDIT):
+             self._add_nav("settings", "Paramètres", self.show_settings)
++            self._add_nav("sync", "Synchronisation", self.show_sync)
+ 
+         # Les prochains modules (approvisionnements, comptabilité...) s'ajoutent ici.
+ 
+         self._sidebar_layout.addStretch(1)
+ 
++        self.sync_label = make_label("", "muted")
++        self._sidebar_layout.addWidget(self.sync_label)
++        self._refresh_sync_label()
++
+         password = QPushButton("Mon mot de passe")
+         password.setProperty("nav", "item")
+         password.setCursor(Qt.CursorShape.PointingHandCursor)

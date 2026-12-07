@@ -1,0 +1,49 @@
+# Déploiement : PostgreSQL + API de synchronisation + Caddy (HTTPS automatique).
+#   cp .env.example .env   (puis renseigner les valeurs)
+#   docker compose up -d --build
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pharmacie
+      POSTGRES_USER: pharmacie
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Définir POSTGRES_PASSWORD dans .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pharmacie -d pharmacie"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Aucun port publié : la base n'est joignable que par l'API (réseau interne Docker).
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://pharmacie:${POSTGRES_PASSWORD}@db:5432/pharmacie
+    # Aucun port publié : seul Caddy (HTTPS) expose l'API.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?Définir DOMAIN dans .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

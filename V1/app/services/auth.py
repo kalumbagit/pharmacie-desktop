@@ -46,7 +46,7 @@ class AuthService:
     def create_first_admin(self, identifiant: str, nom: str, prenom: str, password: str) -> User:
         identifiant = validate_identifiant(identifiant)
         nom = validate_name(nom, "Nom")
-        prenom = validate_name(prenom, "Prénom")
+        prenom = validate_name(prenom, "Prénom",clean=False)
         validate_password_policy(password, identifiant)
         with transaction(self._conn):
             if self._users.count() > 0:

@@ -74,14 +74,19 @@ def validate_identifiant(identifiant: str) -> str:
         )
     return value
 
+def validate_name(value: str, label: str, clean: bool = True) -> str:
+    if clean:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValidationError(f"Le champ « {label} » est obligatoire.")
+        if len(cleaned) > 80:
+            raise ValidationError(f"Le champ « {label} » est trop long.")
+        return cleaned
 
-def validate_name(value: str, label: str) -> str:
-    cleaned = " ".join(value.split())
-    if not cleaned:
-        raise ValidationError(f"Le champ « {label} » est obligatoire.")
-    if len(cleaned) > 80:
+    # clean=False (défaut) : seule la longueur est vérifiée, la valeur est renvoyée telle quelle.
+    if len(value) > 80:
         raise ValidationError(f"Le champ « {label} » est trop long.")
-    return cleaned
+    return value
 
 
 # ----------------------------------------------------------------------------
