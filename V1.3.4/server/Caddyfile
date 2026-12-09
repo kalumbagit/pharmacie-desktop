@@ -1,0 +1,5 @@
+# Certificat HTTPS obtenu et renouvelé automatiquement pour le nom de domaine du .env.
+{$DOMAIN} {
+    encode zstd gzip
+    reverse_proxy api:8000
+}

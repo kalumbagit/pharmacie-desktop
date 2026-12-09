@@ -1,0 +1,1090 @@
+diff -ruN a/app/core/sync_client.py b/app/core/sync_client.py
+--- a/app/core/sync_client.py	2026-12-08 08:38:23.386205001 +0000
++++ b/app/core/sync_client.py	2026-12-08 08:38:23.383863298 +0000
+@@ -21,6 +21,7 @@
+ 
+ from app.core.database import transaction
+ from app.core.errors import AppError
++from app.core.version import APP_VERSION
+ from app.core.sync_spec import APPEND_ONLY, SYNC_TABLES, synced_columns
+ from app.core.sync_state import applying_remote, pending_count, status
+ 
+@@ -41,6 +42,15 @@
+     """Réponse d'erreur du serveur."""
+ 
+ 
++class SyncUpgradeRequired(AppError):
++    """Le serveur refuse ce poste : une mise à jour de l'application est obligatoire (HTTP 426)."""
++
++    def __init__(self, message: str, target_version: str | None, download_url: str) -> None:
++        super().__init__(message)
++        self.target_version = target_version
++        self.download_url = download_url
++
++
+ class Transport(Protocol):
+     def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]: ...
+     def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]: ...
+@@ -78,6 +88,20 @@
+     return url.strip().rstrip("/")
+ 
+ 
++def _upgrade_required(exc: urllib.error.HTTPError) -> SyncUpgradeRequired:
++    try:
++        detail = json.loads(exc.read().decode("utf-8")).get("detail", {})
++    except (ValueError, AttributeError, OSError):
++        detail = {}
++    if not isinstance(detail, dict):
++        detail = {}
++    return SyncUpgradeRequired(
++        str(detail.get("message") or "Une mise à jour de l'application est obligatoire."),
++        detail.get("target_version"),
++        str(detail.get("download_url") or ""),
++    )
++
++
+ class HttpTransport:
+     """Client HTTP minimal (bibliothèque standard : aucune dépendance en plus)."""
+ 
+@@ -104,6 +128,8 @@
+             method=method,
+             headers={
+                 "Authorization": f"Bearer {self._token}",
++                # Version installée : le serveur décide avec elle si ce poste doit être mis à jour.
++                "X-App-Version": APP_VERSION,
+                 "Content-Type": "application/json",
+                 "Accept": "application/json",
+             },
+@@ -112,6 +138,8 @@
+             with urllib.request.urlopen(request, timeout=timeout or self._timeout) as response:
+                 return json.loads(response.read().decode("utf-8"))
+         except urllib.error.HTTPError as exc:
++            if exc.code == 426:
++                raise _upgrade_required(exc) from exc
+             if exc.code == 401:
+                 raise SyncAuthError("Jeton refusé par le serveur (invalide ou poste révoqué).") from exc
+             if exc.code in (502, 503, 504):
+@@ -128,6 +156,10 @@
+     def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+         return self._request("POST", path, body=body)
+ 
++    def app_status(self) -> dict[str, object]:
++        """Politique de mise à jour applicable à CE poste (selon sa version)."""
++        return self._request("GET", "/v1/app/status")
++
+     def ping(self) -> None:
+         """Test de connexion rapide (détection « en ligne / hors ligne »)."""
+         self._request("GET", "/health", timeout=4.0)
+diff -ruN a/app/core/update_policy.py b/app/core/update_policy.py
+--- a/app/core/update_policy.py	1970-01-01 00:00:00.000000000 +0000
++++ b/app/core/update_policy.py	2026-12-08 08:38:23.396655929 +0000
+@@ -0,0 +1,78 @@
++"""Politique de mise à jour : le serveur décide, le poste obéit.
++
++Trois états, définis côté serveur (table `app_release`) :
++- OK                : rien à signaler ;
++- UPDATE_AVAILABLE  : une mise à jour existe, simple alerte ;
++- UPDATE_REQUIRED   : mise à jour obligatoire (correctif de sécurité...) : l'application se bloque
++                      et le serveur refuse la synchronisation tant que le poste est en retard.
++
++Le statut s'évalue TOUJOURS avec la version réellement installée : un poste déjà mis à jour
++n'est plus concerné, sans attendre que le serveur repasse à OK.
++"""
++
++from __future__ import annotations
++
++import sqlite3
++from dataclasses import dataclass
++
++from app.core import version as _version
++from app.core.version import is_older
++
++OK = "OK"
++AVAILABLE = "UPDATE_AVAILABLE"
++REQUIRED = "UPDATE_REQUIRED"
++STATUSES = (OK, AVAILABLE, REQUIRED)
++
++
++@dataclass(frozen=True)
++class UpdatePolicy:
++    status: str = OK
++    target_version: str | None = None
++    message: str = ""
++    download_url: str = ""
++
++    def effective_status(self, current: str | None = None) -> str:
++        """Statut qui s'applique à la version installée (OK si elle atteint la version visée)."""
++        installed = current or _version.APP_VERSION
++        if self.status not in (AVAILABLE, REQUIRED):
++            return OK
++        if not is_older(installed, self.target_version):
++            return OK
++        return self.status
++
++
++def from_server(payload: dict[str, object]) -> UpdatePolicy:
++    """Politique décrite par le serveur. Une valeur inconnue est ignorée (reste OK) : une
++    réponse mal formée ne doit jamais bloquer les utilisateurs."""
++    status = payload.get("status")
++    if status not in STATUSES:
++        return UpdatePolicy()
++    return UpdatePolicy(
++        status=str(status),
++        target_version=(str(payload["target_version"]) if payload.get("target_version") else None),
++        message=str(payload.get("message") or "")[:300],
++        download_url=str(payload.get("download_url") or ""),
++    )
++
++
++def load_policy(conn: sqlite3.Connection) -> UpdatePolicy:
++    try:
++        row = conn.execute(
++            "SELECT update_status, update_target, update_message, update_url "
++            "FROM sync_state WHERE id = 1"
++        ).fetchone()
++    except sqlite3.OperationalError:  # base pas encore migrée
++        return UpdatePolicy()
++    if row is None:
++        return UpdatePolicy()
++    return UpdatePolicy(
++        row["update_status"], row["update_target"], row["update_message"], row["update_url"]
++    )
++
++
++def save_policy(conn: sqlite3.Connection, policy: UpdatePolicy) -> None:
++    conn.execute(
++        "UPDATE sync_state SET update_status = ?, update_target = ?, update_message = ?, "
++        "update_url = ?, update_checked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 1",
++        (policy.status, policy.target_version, policy.message, policy.download_url),
++    )
+diff -ruN a/app/core/version.py b/app/core/version.py
+--- a/app/core/version.py	1970-01-01 00:00:00.000000000 +0000
++++ b/app/core/version.py	2026-12-08 08:38:23.403542048 +0000
+@@ -0,0 +1,27 @@
++"""Version de l'application : À MODIFIER À CHAQUE PUBLICATION.
++
++Elle est annoncée au serveur de synchronisation (en-tête X-App-Version) ; c'est avec elle que
++le serveur décide si ce poste doit être mis à jour (voir app/core/update_policy.py).
++"""
++
++from __future__ import annotations
++
++import re
++
++APP_VERSION = "1.4.0"
++
++_VERSION = re.compile(r"^\s*v?(\d+(?:\.\d+){0,3})")
++
++
++def parse_version(text: str | None) -> tuple[int, int, int, int]:
++    """(1, 4, 0, 0) pour « 1.4 » ; (0, 0, 0, 0) si absent ou illisible."""
++    match = _VERSION.match(text or "")
++    if match is None:
++        return (0, 0, 0, 0)
++    parts = [int(p) for p in match.group(1).split(".")]
++    parts += [0] * (4 - len(parts))
++    return (parts[0], parts[1], parts[2], parts[3])
++
++
++def is_older(version: str | None, target: str | None) -> bool:
++    return parse_version(version) < parse_version(target)
+diff -ruN a/app/migrations/0009_update_policy.sql b/app/migrations/0009_update_policy.sql
+--- a/app/migrations/0009_update_policy.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/app/migrations/0009_update_policy.sql	2026-12-08 08:38:23.432265201 +0000
+@@ -0,0 +1,13 @@
++-- Migration 0009 : politique de mise à jour reçue du serveur, mémorisée sur le poste.
++--
++-- Elle est conservée localement pour qu'un poste HORS LIGNE reste soumis à la dernière consigne
++-- connue (sinon il suffirait de couper le réseau pour contourner une mise à jour obligatoire).
++-- Ce n'est PAS une donnée synchronisée : chaque poste a la sienne.
++
++ALTER TABLE sync_state
++    ADD COLUMN update_status TEXT NOT NULL DEFAULT 'OK'
++    CHECK (update_status IN ('OK', 'UPDATE_AVAILABLE', 'UPDATE_REQUIRED'));
++ALTER TABLE sync_state ADD COLUMN update_target TEXT;
++ALTER TABLE sync_state ADD COLUMN update_message TEXT NOT NULL DEFAULT '';
++ALTER TABLE sync_state ADD COLUMN update_url TEXT NOT NULL DEFAULT '';
++ALTER TABLE sync_state ADD COLUMN update_checked_at TEXT;
+diff -ruN a/app/ui/cash_pages.py b/app/ui/cash_pages.py
+--- a/app/ui/cash_pages.py	2026-12-08 08:38:23.472845163 +0000
++++ b/app/ui/cash_pages.py	2026-12-08 08:38:23.470008104 +0000
+@@ -575,6 +575,10 @@
+ 
+         self._refresh()
+ 
++    def has_pending_work(self) -> bool:
++        """Panier non vide : la fenêtre principale n'interrompt pas une vente en cours."""
++        return bool(self.cart or self.acts)
++
+     def _rows(self) -> list[ActLine | CartLine]:
+         """Lignes affichées dans le panier : les actes d'abord, puis les produits."""
+         return [*self.acts, *self.cart]
+diff -ruN a/app/ui/main_window.py b/app/ui/main_window.py
+--- a/app/ui/main_window.py	2026-12-08 08:38:23.488323072 +0000
++++ b/app/ui/main_window.py	2026-12-08 08:38:23.486462847 +0000
+@@ -16,6 +16,7 @@
+     QHBoxLayout,
+     QLabel,
+     QMainWindow,
++    QMessageBox,
+     QPushButton,
+     QVBoxLayout,
+     QWidget,
+@@ -25,6 +26,8 @@
+ from app.core.errors import AppError
+ from app.core.security import Permission, UserContext
+ from app.models import Lot, Product, Service, Supplier, User
++from app.core.update_policy import AVAILABLE, REQUIRED, UpdatePolicy, load_policy
++from app.core.version import APP_VERSION
+ from app.services.actes import ServiceCatalog
+ from app.services.app_settings import AppSettingsService
+ from app.services.auth import AuthService
+@@ -54,11 +57,17 @@
+ from app.ui.settings_page import SettingsPage
+ from app.ui.supplier_pages import SupplierFormPage, SuppliersPage
+ from app.ui.sync_pages import SyncConnectPage, SyncPage, describe
++from app.ui.update_pages import UpdateRequiredPage
+ from app.ui.sync_worker import DISABLED, SyncWorker
+ from app.ui.theme import make_label
+ from app.ui.user_pages import TempPasswordPage, UserFormPage, UsersPage
+ 
+ 
++# Pages qui restent affichables malgré une mise à jour obligatoire : le blocage lui-même, et
++# l'écran de fin de vente (reçu à imprimer). La page suivante, elle, est bloquée.
++_PAGES_ALLOWED_WHEN_BLOCKED = (UpdateRequiredPage, SaleDonePage)
++
++
+ class MainWindow(QMainWindow):
+     # Relais de la fin d'un cycle de synchronisation (émis depuis le thread de synchronisation).
+     sync_cycle_done = Signal(bool, str)
+@@ -123,12 +132,79 @@
+         n'est pas rattaché à un serveur."""
+         self.sync_state: tuple[str, int, str] = (DISABLED, 0, "")
+         self.sync_label: QLabel | None = None
++        # Dernière consigne de mise à jour reçue du serveur (mémorisée : valable hors ligne).
++        self._update_policy = load_policy(self.conn)
++        self._update_notice_shown = False
++        self.update_label: QLabel | None = None
+         self.sync_worker = SyncWorker(self.settings.db_path)
++        self.sync_worker.update_policy_changed.connect(self._on_update_policy)
+         self.sync_worker.status_changed.connect(self._on_sync_status)
+         self.sync_worker.cycle_done.connect(self.sync_cycle_done)
+         self.sync_worker.data_received.connect(self._on_sync_data)
+         self.sync_worker.start()
+ 
++    # --- mise à jour imposée par le serveur ---------------------------------------
++
++    @property
++    def update_required(self) -> bool:
++        return self._update_policy.effective_status() == REQUIRED
++
++    def _update_state(self) -> str:
++        return self._update_policy.effective_status()
++
++    def request_policy_check(self) -> None:
++        self.sync_worker.check_policy_now()
++
++    def _has_unsaved_work(self) -> bool:
++        """Vente en cours : on ne la coupe pas pour afficher le blocage (voir _on_update_policy)."""
++        check = getattr(self._page, "has_pending_work", None)
++        return bool(check()) if callable(check) else False
++
++    def _on_update_policy(self, status: str, target: str, message: str, url: str) -> None:
++        was_blocked = self.update_required
++        self._update_policy = UpdatePolicy(status, target or None, message, url)
++        self._refresh_update_label()
++        if self.update_required:
++            # Une vente commencée se termine : le blocage s'affiche à la prochaine navigation
++            # (navigate() le garantit), jamais au milieu d'un encaissement.
++            if not self._has_unsaved_work() and not isinstance(self._page, UpdateRequiredPage):
++                self.navigate(UpdateRequiredPage(self, self._update_policy))
++        elif was_blocked:
++            # La consigne est levée (ou la mise à jour faite) : retour à l'écran de connexion.
++            self.start()
++        else:
++            self._announce_update_once()
++
++    def _refresh_update_label(self) -> None:
++        label = self.update_label
++        if label is None:
++            return
++        policy = self._update_policy
++        if self._update_state() != AVAILABLE:
++            label.hide()
++            return
++        label.setText(f"⬆ Mise à jour disponible ({policy.target_version})")
++        label.setToolTip(policy.message)
++        label.show()
++
++    def _announce_update_once(self) -> None:
++        """Une seule fenêtre d'information par session pour « mise à jour disponible »."""
++        if (
++            self._update_state() == AVAILABLE
++            and self._ctx is not None
++            and not self._update_notice_shown
++        ):
++            self._update_notice_shown = True
++            policy = self._update_policy
++            QMessageBox.information(
++                self,
++                "Mise à jour disponible",
++                f"La version {policy.target_version} est disponible "
++                f"(vous utilisez la {APP_VERSION}).\n\n"
++                f"{policy.message}".rstrip()
++                + "\n\nContactez l'équipe de développement pour l'installer.",
++            )
++
+     def request_sync(self) -> None:
+         self.sync_worker.sync_now()
+ 
+@@ -170,6 +246,10 @@
+ 
+     def navigate(self, page: QWidget) -> None:
+         """Vide la zone de contenu et y charge `page`."""
++        if self.update_required and not isinstance(page, _PAGES_ALLOWED_WHEN_BLOCKED):
++            # Mise à jour obligatoire : plus aucune autre page n'est accessible.
++            page.deleteLater()
++            page = UpdateRequiredPage(self, self._update_policy)
+         if self._page is not None:
+             self._content_layout.removeWidget(self._page)
+             self._page.hide()
+@@ -212,6 +292,7 @@
+         self._build_sidebar()
+         self.sidebar.show()
+         self.show_home()
++        self._announce_update_once()
+ 
+     # --- pages de l'application ----------------------------------------------------
+ 
+@@ -429,6 +510,10 @@
+         self.sync_label = make_label("", "muted")
+         self._sidebar_layout.addWidget(self.sync_label)
+         self._refresh_sync_label()
++        self.update_label = make_label("", "muted")
++        self.update_label.setStyleSheet("color: #b45309; font-weight: 600;")
++        self._sidebar_layout.addWidget(self.update_label)
++        self._refresh_update_label()
+ 
+         password = QPushButton("Mon mot de passe")
+         password.setProperty("nav", "item")
+diff -ruN a/app/ui/sync_pages.py b/app/ui/sync_pages.py
+--- a/app/ui/sync_pages.py	2026-12-08 08:38:23.509137443 +0000
++++ b/app/ui/sync_pages.py	2026-12-08 08:38:23.506832928 +0000
+@@ -16,7 +16,17 @@
+     resolve_reject,
+     status,
+ )
+-from app.ui.sync_worker import AUTH, CONFLICTS, DISABLED, ERROR, OFFLINE, PENDING, SYNCED, SYNCING
++from app.ui.sync_worker import (
++    AUTH,
++    CONFLICTS,
++    DISABLED,
++    ERROR,
++    OFFLINE,
++    PENDING,
++    SYNCED,
++    SYNCING,
++    UPGRADE,
++)
+ from app.ui.theme import CardPage, make_button, make_label
+ 
+ if TYPE_CHECKING:
+@@ -31,6 +41,7 @@
+     CONFLICTS: "À examiner",
+     AUTH: "Jeton refusé",
+     ERROR: "Erreur de synchronisation",
++    UPGRADE: "Mise à jour obligatoire",
+ }
+ 
+ 
+diff -ruN a/app/ui/sync_worker.py b/app/ui/sync_worker.py
+--- a/app/ui/sync_worker.py	2026-12-08 08:38:23.520001296 +0000
++++ b/app/ui/sync_worker.py	2026-12-08 08:38:23.517875754 +0000
+@@ -14,6 +14,7 @@
+ 
+ import logging
+ import threading
++import time
+ from pathlib import Path
+ 
+ from PySide6.QtCore import QObject, Signal
+@@ -24,7 +25,10 @@
+     SyncAuthError,
+     SyncEngine,
+     SyncNetworkError,
++    SyncServerError,
++    SyncUpgradeRequired,
+ )
++from app.core.update_policy import REQUIRED, UpdatePolicy, from_server, save_policy
+ from app.core.sync_state import pending_count, record_result, server_config, status
+ 
+ logger = logging.getLogger(__name__)
+@@ -38,12 +42,17 @@
+ CONFLICTS = "conflicts"  # à jour, mais des changements refusés sont à examiner
+ AUTH = "auth"  # jeton refusé
+ ERROR = "error"  # autre erreur
++UPGRADE = "upgrade"  # mise à jour obligatoire : le serveur refuse la synchronisation
++
++POLICY_CHECK_EVERY = 300.0  # secondes entre deux demandes de politique de mise à jour
+ 
+ 
+ class SyncWorker(QObject):
+     status_changed = Signal(str, int, str)  # état, changements en attente, détail
+     cycle_done = Signal(bool, str)  # succès ?, message
+-    data_received = Signal()  # des données d'un autre poste ont été appliquées
++    data_received = Signal()
++    # statut, version visée, message, adresse de téléchargement
++    update_policy_changed = Signal(str, str, str, str)  # des données d'un autre poste ont été appliquées
+ 
+     def __init__(self, db_path: Path | str, interval: float = 15.0) -> None:
+         super().__init__()
+@@ -52,6 +61,8 @@
+         self._stop = threading.Event()
+         self._wake = threading.Event()
+         self._thread: threading.Thread | None = None
++        self._last_policy_check = float("-inf")
++        self._force_policy_check = False
+ 
+     # --- thread -----------------------------------------------------------------------
+     def start(self) -> None:
+@@ -71,6 +82,11 @@
+     def is_running(self) -> bool:
+         return self._thread is not None and self._thread.is_alive()
+ 
++    def check_policy_now(self) -> None:
++        """Redemande la politique de mise à jour au prochain cycle (bouton « Vérifier »)."""
++        self._force_policy_check = True
++        self._wake.set()
++
+     def sync_now(self) -> None:
+         """Demande un cycle immédiat (sans attendre l'intervalle)."""
+         self._wake.set()
+@@ -83,6 +99,32 @@
+         if self._thread is not None:
+             self._thread.join(wait)
+ 
++    def _refresh_policy(self, conn, transport: HttpTransport) -> None:
++        """Interroge le serveur sur la politique de mise à jour (au plus toutes les 5 minutes)."""
++        now = time.monotonic()
++        if not self._force_policy_check and now - self._last_policy_check < POLICY_CHECK_EVERY:
++            return
++        self._force_policy_check = False
++        self._last_policy_check = now
++        try:
++            policy = from_server(transport.app_status())
++        except SyncServerError as exc:
++            # Serveur pas encore à jour (route absente...) : la synchronisation ne doit pas en
++            # souffrir. On garde la dernière consigne connue.
++            logger.warning("Politique de mise à jour indisponible : %s", exc)
++            return
++        self._publish_policy(conn, policy)
++
++    def _publish_policy(self, conn, policy: UpdatePolicy) -> None:
++        save_policy(conn, policy)  # mémorisée : un poste hors ligne reste soumis à la consigne
++        if not self._stop.is_set():
++            self.update_policy_changed.emit(
++                policy.status,
++                policy.target_version or "",
++                policy.message,
++                policy.download_url,
++            )
++
+     def _emit(self, state: str, pending: int, detail: str) -> None:
+         if not self._stop.is_set():  # jamais d'émission pendant / après la fermeture
+             self.status_changed.emit(state, pending, detail)
+@@ -106,7 +148,19 @@
+         try:
+             transport = HttpTransport(*config)
+             transport.ping()
++            self._refresh_policy(conn, transport)
+             report = SyncEngine(conn, transport).run_once()
++        except SyncUpgradeRequired as exc:
++            # Le serveur a refusé ce poste : on retient la consigne, même hors ligne ensuite.
++            self._publish_policy(
++                conn,
++                UpdatePolicy(
++                    REQUIRED, exc.target_version, str(exc)[:300], exc.download_url
++                ),
++            )
++            self._emit(UPGRADE, pending_count(conn), str(exc))
++            self._done(False, str(exc))
++            return
+         except SyncNetworkError as exc:
+             self._emit(OFFLINE, pending_count(conn), str(exc))
+             self._done(False, str(exc))
+diff -ruN a/app/ui/update_pages.py b/app/ui/update_pages.py
+--- a/app/ui/update_pages.py	1970-01-01 00:00:00.000000000 +0000
++++ b/app/ui/update_pages.py	2026-12-08 08:38:23.530362470 +0000
+@@ -0,0 +1,59 @@
++"""Écran de mise à jour obligatoire."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from PySide6.QtCore import QUrl
++from PySide6.QtGui import QDesktopServices
++
++from app.core.update_policy import UpdatePolicy
++from app.core.version import APP_VERSION
++from app.ui.theme import CardPage, make_button, make_label
++
++if TYPE_CHECKING:
++    from app.ui.main_window import MainWindow
++
++DEFAULT_MESSAGE = (
++    "Une mise à jour de l'application est nécessaire (correctif de sécurité ou de fiabilité). "
++    "Contactez l'équipe de développement pour l'obtenir."
++)
++
++
++class UpdateRequiredPage(CardPage):
++    """Remplace tout le reste de l'application tant que la mise à jour n'est pas faite."""
++
++    def __init__(self, win: MainWindow, policy: UpdatePolicy) -> None:
++        super().__init__(
++            "Mise à jour obligatoire",
++            policy.message or DEFAULT_MESSAGE,
++            width=620,
++        )
++        self.win = win
++        win.sidebar.hide()  # plus aucune navigation possible
++        self.form.addRow("Version installée", make_label(APP_VERSION))
++        self.form.addRow("Version requise", make_label(policy.target_version or "—"))
++        self.info = make_label(
++            "Vos données sont conservées. Une fois la mise à jour installée, l'application "
++            "redémarre normalement.",
++            "muted",
++        )
++        self.body.insertWidget(self.body.indexOf(self.error), self.info)
++
++        quit_button = make_button("Quitter", "secondary")
++        quit_button.clicked.connect(lambda _checked=False: win.close())
++        check = make_button("Vérifier à nouveau", "secondary")
++        check.clicked.connect(lambda _checked=False: self._recheck())
++        buttons = [quit_button, check]
++        if policy.download_url:
++            download = make_button("Télécharger la mise à jour")
++            download.clicked.connect(
++                lambda _checked=False: QDesktopServices.openUrl(QUrl(policy.download_url))
++            )
++            buttons.append(download)
++        self.add_buttons(*buttons)
++
++    def _recheck(self) -> None:
++        self.set_error("")
++        self.info.setText("Vérification auprès du serveur…")
++        self.win.request_policy_check()
+diff -ruN a/tests/test_sync_outbox.py b/tests/test_sync_outbox.py
+--- a/tests/test_sync_outbox.py	2026-12-08 08:38:23.557440613 +0000
++++ b/tests/test_sync_outbox.py	2026-12-08 08:38:23.555456912 +0000
+@@ -8,7 +8,7 @@
+ 
+ import pytest
+ 
+-from app.core.database import MIGRATIONS_DIR, connect, migrate
++from app.core.database import MIGRATIONS_DIR, connect, discover, migrate
+ from app.core.security import Permission, UserContext
+ from app.core.sync_spec import SNAPSHOT_ORDER
+ from app.core.sync_state import (
+@@ -247,7 +247,9 @@
+         "INSERT INTO stock_movements (type, product_id, lot_id, quantite_signee, user_id) "
+         "VALUES ('STOCK_INITIAL', 1, 1, 10, 1)"
+     )
+-    assert migrate(c) == [5, 6, 7, 8]  # mise à jour d'une base existante
++    later = [m.version for m in discover() if m.version > 4]
++    assert later[:4] == [5, 6, 7, 8]
++    assert migrate(c) == later  # mise à jour d'une base existante
+     assert c.execute("SELECT COUNT(*) FROM lots").fetchone()[0] == 1
+     assert c.execute("SELECT quantite_disponible FROM lots").fetchone()[0] == 10
+     # Les produits existants restent suivis par lot, comme avant la migration.
+@@ -275,7 +277,7 @@
+     enroll_device(c, "clinique-1", "CLINIQUE")
+     c.execute("UPDATE sync_outbox SET sent_at = '2026-01-01T00:00:00Z'")  # file déjà envoyée
+ 
+-    assert migrate(c) == [7, 8]
++    assert migrate(c)[:2] == [7, 8]  # puis les suivantes, quelles qu'elles soient
+ 
+     c.execute("UPDATE products SET prix_vente = 123 WHERE id = 1")
+     c.execute(
+diff -ruN a/tests/test_update_policy_client.py b/tests/test_update_policy_client.py
+--- a/tests/test_update_policy_client.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_update_policy_client.py	2026-12-08 08:38:23.570112695 +0000
+@@ -0,0 +1,302 @@
++"""Poste : mise à jour imposée par le serveur (OK / disponible / obligatoire)."""
++
++from __future__ import annotations
++
++import os
++import time
++
++import pytest
++
++pytest.importorskip("fastapi")
++pytest.importorskip("pgserver")
++os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
++
++from PySide6.QtWidgets import QMessageBox  # noqa: E402
++
++from app.core.database import connect, migrate  # noqa: E402
++from app.core.sync_client import (  # noqa: E402
++    HttpTransport,
++    SyncServerError,
++    SyncUpgradeRequired,
++)
++from app.core.sync_state import configure_server, enroll_device  # noqa: E402
++from app.core.update_policy import (  # noqa: E402
++    AVAILABLE,
++    OK,
++    REQUIRED,
++    UpdatePolicy,
++    from_server,
++    load_policy,
++    save_policy,
++)
++from app.core.version import APP_VERSION, is_older, parse_version  # noqa: E402
++from app.ui.auth_pages import LoginPage, SetupPage  # noqa: E402
++from app.ui.cash_pages import CashPage, SaleDonePage  # noqa: E402
++from app.ui.sync_worker import SYNCED, UPGRADE, SyncWorker  # noqa: E402
++from app.ui.update_pages import UpdateRequiredPage  # noqa: E402
++from tests.test_actes_ui import qapp, window  # noqa: E402,F401
++from tests.test_sync_engine import live_server  # noqa: E402,F401
++from tests.test_sync_server import pg, server_db, srv  # noqa: E402,F401
++from tests.test_update_policy_server import set_policy  # noqa: E402
++
++
++def wait_until(app, condition, timeout=20.0):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        app.processEvents()
++        if condition():
++            return True
++        time.sleep(0.02)
++    return False
++
++
++def attach(conn, url, token):
++    enroll_device(conn, "clinique-1", "CLINIQUE")
++    configure_server(conn, url, token)
++
++
++# --- versions et politique --------------------------------------------------------------
++def test_version_helpers_and_the_current_version():
++    assert parse_version(APP_VERSION) > (0, 0, 0, 0)
++    assert is_older("1.3.0", "1.4.0") and not is_older("1.4.0", "1.4.0")
++
++
++def test_effective_status_uses_the_installed_version():
++    required = UpdatePolicy(REQUIRED, "9.9.9", "Obligatoire")
++    assert required.effective_status("1.0.0") == REQUIRED
++    assert required.effective_status("9.9.9") == OK  # déjà à jour : plus concerné
++    assert UpdatePolicy(AVAILABLE, "9.9.9").effective_status("1.0.0") == AVAILABLE
++    assert UpdatePolicy().effective_status("1.0.0") == OK
++
++
++def test_a_malformed_server_answer_never_blocks_the_users():
++    for garbage in ({}, {"status": "N_IMPORTE_QUOI"}, {"status": None}, {"status": 3}):
++        assert from_server(garbage).effective_status("0.0.1") == OK
++    parsed = from_server(
++        {"status": "UPDATE_REQUIRED", "target_version": "2.0.0", "message": "m" * 500}
++    )
++    assert parsed.status == REQUIRED and len(parsed.message) == 300
++
++
++def test_the_policy_survives_a_restart(tmp_path):
++    conn = connect(tmp_path / "p.db")
++    migrate(conn)
++    assert load_policy(conn) == UpdatePolicy()
++    save_policy(conn, UpdatePolicy(REQUIRED, "1.9.0", "Correctif de sécurité", "https://x.cm/u"))
++    reopened = connect(tmp_path / "p.db")
++    assert load_policy(reopened) == UpdatePolicy(
++        REQUIRED, "1.9.0", "Correctif de sécurité", "https://x.cm/u"
++    )
++
++
++# --- transport --------------------------------------------------------------------------
++def test_transport_announces_its_version_and_maps_http_426(live_server):  # noqa: F811
++    url, tokens = live_server
++    transport = HttpTransport(url, tokens["clinique-1"])
++    assert from_server(transport.app_status()).status == OK
++    assert (
++        server_db.connect()
++        .execute("SELECT app_version FROM devices WHERE code = 'clinique-1'")
++        .fetchone()["app_version"]
++        == APP_VERSION
++    )
++
++    set_policy(
++        "UPDATE_REQUIRED", "99.0.0", "Correctif de sécurité obligatoire.", "https://exemple.cm/v99"
++    )
++    with pytest.raises(SyncUpgradeRequired) as refused:
++        transport.get("/v1/sync/pull", {"after": 0, "limit": 10})
++    assert refused.value.target_version == "99.0.0"
++    assert refused.value.download_url == "https://exemple.cm/v99"
++    assert "sécurité" in str(refused.value)
++    assert (
++        from_server(transport.app_status()).status == REQUIRED
++    )  # le poste peut toujours demander pourquoi
++
++
++# --- thread de synchronisation ------------------------------------------------------------
++def make_worker(tmp_path, url, token):
++    conn = connect(tmp_path / "w.db")
++    migrate(conn)
++    attach(conn, url, token)
++    worker = SyncWorker(tmp_path / "w.db")
++    seen = {"policy": [], "state": []}
++    worker.update_policy_changed.connect(lambda *args: seen["policy"].append(args))
++    worker.status_changed.connect(lambda state, pending, detail: seen["state"].append(state))
++    return conn, worker, seen
++
++
++def test_worker_reports_each_policy_and_throttles_the_checks(tmp_path, qapp, live_server):  # noqa: F811
++    url, tokens = live_server
++    conn, worker, seen = make_worker(tmp_path, url, tokens["clinique-1"])
++
++    worker.run_cycle(conn)
++    assert seen["policy"] == [("OK", "", "", "")] and seen["state"][-1] == SYNCED
++    worker.run_cycle(conn)
++    assert len(seen["policy"]) == 1  # pas de nouvelle demande avant 5 minutes
++
++    set_policy("UPDATE_AVAILABLE", "99.0.0", "Nouvelle version.", "https://exemple.cm/v99")
++    worker.check_policy_now()
++    worker.run_cycle(conn)
++    assert seen["policy"][-1] == (
++        "UPDATE_AVAILABLE",
++        "99.0.0",
++        "Nouvelle version.",
++        "https://exemple.cm/v99",
++    )
++    assert seen["state"][-1] == SYNCED  # une simple alerte ne gêne pas la synchronisation
++    assert load_policy(conn).status == AVAILABLE  # mémorisée
++
++    set_policy("OK")
++    worker.check_policy_now()
++    worker.run_cycle(conn)
++    assert seen["policy"][-1][0] == "OK" and load_policy(conn).status == OK
++
++
++def test_worker_stops_syncing_and_remembers_a_required_update(tmp_path, qapp, live_server):  # noqa: F811
++    url, tokens = live_server
++    conn, worker, seen = make_worker(tmp_path, url, tokens["clinique-1"])
++    set_policy("UPDATE_REQUIRED", "99.0.0", "Correctif de sécurité.", "https://exemple.cm/v99")
++    worker.run_cycle(conn)
++    assert seen["policy"][-1][:2] == ("UPDATE_REQUIRED", "99.0.0")
++    assert seen["state"][-1] == UPGRADE
++    stored = load_policy(conn)
++    assert stored.status == REQUIRED and stored.effective_status() == REQUIRED
++
++
++def test_an_old_server_without_the_route_does_not_break_the_synchronisation(
++    tmp_path,
++    qapp,
++    live_server,
++    monkeypatch,  # noqa: F811
++):
++    url, tokens = live_server
++    conn, worker, seen = make_worker(tmp_path, url, tokens["clinique-1"])
++
++    def missing_route(self):
++        raise SyncServerError("Erreur du serveur (HTTP 404).")
++
++    monkeypatch.setattr(HttpTransport, "app_status", missing_route)
++    worker.run_cycle(conn)
++    assert seen["state"][-1] == SYNCED and seen["policy"] == []
++
++
++# --- fenêtre principale -----------------------------------------------------------------
++def test_required_update_blocks_every_screen_and_is_lifted_cleanly(window, qapp):  # noqa: F811
++    window.show_home()
++    window._on_update_policy(REQUIRED, "99.0.0", "Correctif de sécurité.", "https://exemple.cm/v99")
++    assert isinstance(window._page, UpdateRequiredPage) and window.sidebar.isHidden()
++    for go in (
++        window.show_home,
++        window.show_products,
++        window.show_cash,
++        window.show_services,
++        window.show_login,
++    ):
++        go()
++        assert isinstance(window._page, UpdateRequiredPage), go.__name__
++
++    # La consigne est levée côté serveur : l'application revient à la normale, sans redémarrage.
++    window._on_update_policy(OK, "", "", "")
++    assert isinstance(window._page, (LoginPage, SetupPage))
++    window.show_home()
++    assert not isinstance(window._page, UpdateRequiredPage)
++
++
++def test_an_up_to_date_station_is_never_blocked(window):  # noqa: F811
++    window._on_update_policy(REQUIRED, "1.0.0", "Ancienne consigne encore affichée.", "")
++    assert not window.update_required  # version installée >= version visée
++    window.show_home()
++    assert not isinstance(window._page, UpdateRequiredPage)
++
++
++def test_a_sale_in_progress_is_never_cut_but_the_next_screen_is_blocked(window, qapp, monkeypatch):  # noqa: F811
++    from app.services.actes import ServiceInput
++
++    consult = window.service_catalog.create_service(
++        window.ctx, ServiceInput("Consultation", "CONSULTATION", 3000)
++    )
++    window.cash.open_session(window.ctx, 0)
++    window.show_cash()
++    page = window._page
++    assert isinstance(page, CashPage)
++    page.act_picker.setCurrentText(next(k for k, s in page._services.items() if s.id == consult.id))
++    page._add_act()
++    assert page.has_pending_work()
++
++    window._on_update_policy(REQUIRED, "99.0.0", "Obligatoire.", "")
++    assert window._page is page  # le panier est intact : on n'interrompt pas l'encaissement
++
++    page.pay_amount.setValue(page._quote.net)
++    page._validate()
++    assert isinstance(window._page, SaleDonePage)  # le reçu reste accessible
++    window.show_cash()  # « nouvelle vente » : c'est ici que le blocage s'applique
++    assert isinstance(window._page, UpdateRequiredPage)
++
++
++def test_available_update_shows_a_banner_and_one_notice_per_session(window, monkeypatch):  # noqa: F811
++    shown = []
++    monkeypatch.setattr(
++        QMessageBox, "information", staticmethod(lambda *args, **kw: shown.append(args[2]))
++    )
++    window._enter_app()
++    assert window.update_label.isHidden()  # rien à signaler : aucun message
++
++    window._on_update_policy(AVAILABLE, "99.0.0", "Meilleur suivi des stocks.", "")
++    assert not window.update_label.isHidden() and "99.0.0" in window.update_label.text()
++    assert len(shown) == 1 and "Meilleur suivi" in shown[0] and APP_VERSION in shown[0]
++    window._on_update_policy(AVAILABLE, "99.0.0", "Meilleur suivi des stocks.", "")
++    assert len(shown) == 1  # une seule fenêtre par session
++    assert not isinstance(window._page, UpdateRequiredPage)  # alerte seulement, rien de bloqué
++
++    window._on_update_policy(OK, "", "", "")
++    assert window.update_label.isHidden()
++
++
++def test_the_required_update_applies_at_startup_even_offline(tmp_path, monkeypatch, qapp):
++    """Couper le réseau ne permet pas de contourner une mise à jour obligatoire."""
++    from app.core.config import Settings
++    from app.ui.main_window import MainWindow
++
++    monkeypatch.setenv("PHARMACIE_DATA_DIR", str(tmp_path / "data"))
++    monkeypatch.setenv("PHARMACIE_DOCUMENTS_DIR", str(tmp_path / "docs"))
++    settings = Settings.load()
++    settings.ensure_dirs()
++    conn = connect(settings.db_path)
++    migrate(conn)
++    attach(conn, "http://127.0.0.1:9", "jeton")  # serveur injoignable
++    save_policy(conn, UpdatePolicy(REQUIRED, "99.0.0", "Obligatoire.", ""))
++    win = MainWindow(settings, conn)
++    try:
++        assert isinstance(win._page, UpdateRequiredPage)
++        win.show_login()
++        assert isinstance(win._page, UpdateRequiredPage)
++    finally:
++        win.close()
++        deadline = time.monotonic() + 3
++        while win.sync_worker.is_running() and time.monotonic() < deadline:
++            time.sleep(0.02)
++        conn.close()
++        win.deleteLater()
++        qapp.processEvents()
++
++
++def test_end_to_end_the_developer_flips_the_switch_on_the_server(window, qapp, live_server):  # noqa: F811
++    """Le scénario complet : la commande vient du serveur, l'application obéit puis se débloque."""
++    url, tokens = live_server
++    attach(window.conn, url, tokens["clinique-1"])
++    window.request_sync()
++    assert wait_until(qapp, lambda: window.sync_state[0] == SYNCED)
++    assert not isinstance(window._page, UpdateRequiredPage)
++
++    set_policy(
++        "UPDATE_REQUIRED", "99.0.0", "Correctif de sécurité obligatoire.", "https://exemple.cm/v99"
++    )
++    window.request_policy_check()
++    assert wait_until(qapp, lambda: isinstance(window._page, UpdateRequiredPage))
++    assert load_policy(window.conn).status == REQUIRED
++
++    set_policy("OK")
++    window._page._recheck()
++    assert wait_until(qapp, lambda: not isinstance(window._page, UpdateRequiredPage))
++    assert not window.update_required
+diff -ruN a/tests/test_update_policy_server.py b/tests/test_update_policy_server.py
+--- a/tests/test_update_policy_server.py	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/test_update_policy_server.py	2026-12-08 08:38:23.576015449 +0000
+@@ -0,0 +1,171 @@
++"""Serveur : politique de mise à jour (OK / mise à jour disponible / mise à jour nécessaire)."""
++
++from __future__ import annotations
++
++import pytest
++
++pytest.importorskip("fastapi")
++pytest.importorskip("pgserver")
++
++from sync_server import cli, release  # noqa: E402
++from sync_server.versions import is_older, parse_version  # noqa: E402
++
++from tests.test_sync_server import auth, pg, server_db, sql, srv  # noqa: E402,F401
++
++
++def headers(client, version, code="clinique-1"):
++    h = auth(client, code)
++    if version is not None:
++        h["X-App-Version"] = version
++    return h
++
++
++def set_policy(status, version=None, message="", url=""):
++    with server_db.connect() as conn:
++        return release.set_release(conn, status, version, message, url, changed_by="test")
++
++
++def status_of(client, version, code="clinique-1"):
++    r = client.get("/v1/app/status", headers=headers(client, version, code))
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++# --- versions ---------------------------------------------------------------------------
++def test_version_comparison():
++    assert parse_version("1.4.0") == (1, 4, 0, 0) == parse_version("v1.4")
++    assert parse_version(None) == parse_version("n'importe quoi") == (0, 0, 0, 0)
++    assert is_older("1.3.9", "1.4.0") and is_older("1.9", "1.10") and is_older(None, "0.0.1")
++    assert not is_older("1.4.0", "1.4") and not is_older("2.0", "1.99.99")
++
++
++# --- les trois états --------------------------------------------------------------------
++def test_ok_by_default_and_the_station_version_is_recorded(srv):
++    assert status_of(srv, "1.3.0") == {
++        "status": "OK",
++        "target_version": None,
++        "message": "",
++        "download_url": "",
++    }
++    versions = {r["code"]: r["app_version"] for r in sql("SELECT code, app_version FROM devices")}
++    assert versions == {"clinique-1": "1.3.0", "admin-1": None}
++
++
++def test_update_available_alerts_only_stations_that_are_late(srv):
++    set_policy(
++        "UPDATE_AVAILABLE",
++        "1.5.0",
++        "Nouvelle version : meilleur suivi des stocks.",
++        "https://exemple.cm/v1.5.0",
++    )
++    late = status_of(srv, "1.4.0")
++    assert late["status"] == "UPDATE_AVAILABLE" and late["target_version"] == "1.5.0"
++    assert late["message"].startswith("Nouvelle version") and late["download_url"].endswith(
++        "v1.5.0"
++    )
++    assert status_of(srv, "1.5.0")["status"] == "OK"  # déjà à jour : aucun message
++    assert status_of(srv, "1.6.2")["status"] == "OK"  # plus récent : idem
++    # Une simple alerte ne bloque RIEN : la synchronisation continue.
++    assert srv.get("/v1/sync/pull", headers=headers(srv, "1.4.0")).status_code == 200
++
++
++def test_update_required_blocks_the_synchronisation_of_late_stations(srv):
++    set_policy(
++        "UPDATE_REQUIRED",
++        "1.5.0",
++        "Correctif de sécurité obligatoire.",
++        "https://exemple.cm/v1.5.0",
++    )
++    late = headers(srv, "1.4.0")
++    for call in (
++        lambda: srv.get("/v1/sync/pull", headers=late),
++        lambda: srv.post("/v1/sync/push", json={"changes": []}, headers=late),
++    ):
++        response = call()
++        assert response.status_code == 426
++        detail = response.json()["detail"]
++        assert detail["code"] == "UPDATE_REQUIRED" and detail["target_version"] == "1.5.0"
++        assert "sécurité" in detail["message"]
++    # Le poste en retard peut toujours savoir POURQUOI (sinon il ne pourrait rien afficher).
++    assert srv.get("/v1/whoami", headers=late).status_code == 200
++    assert status_of(srv, "1.4.0")["status"] == "UPDATE_REQUIRED"
++    # Un poste à jour continue de travailler normalement.
++    ok = headers(srv, "1.5.0")
++    assert srv.get("/v1/sync/pull", headers=ok).status_code == 200
++    assert srv.post("/v1/sync/push", json={"changes": []}, headers=ok).status_code == 200
++
++
++def test_a_station_that_announces_no_version_counts_as_very_old(srv):
++    set_policy("UPDATE_REQUIRED", "1.5.0", "Obligatoire.")
++    assert srv.get("/v1/sync/pull", headers=headers(srv, None)).status_code == 426
++
++
++def test_lifting_the_requirement_unblocks_everyone_at_once(srv):
++    set_policy("UPDATE_REQUIRED", "1.5.0")
++    assert srv.get("/v1/sync/pull", headers=headers(srv, "1.4.0")).status_code == 426
++    set_policy("OK")
++    assert srv.get("/v1/sync/pull", headers=headers(srv, "1.4.0")).status_code == 200
++    assert status_of(srv, "1.4.0")["status"] == "OK"
++
++
++# --- sécurité de la table ---------------------------------------------------------------
++def test_a_station_can_never_write_the_release_policy(srv):
++    """La table fait partie du serveur, pas des tables synchronisées : sinon un poste pourrait
++    s'auto-déclarer à jour ou bloquer tous les autres."""
++    attempt = {
++        "seq": 1,
++        "table": "app_release",
++        "row_id": 1,
++        "op": "U",
++        "payload": {"id": 1, "status": "OK", "target_version": None},
++    }
++    r = srv.post("/v1/sync/push", json={"changes": [attempt]}, headers=headers(srv, "1.5.0"))
++    assert r.status_code == 200 and [x["seq"] for x in r.json()["rejected"]] == [1]
++    assert "Table inconnue" in r.json()["rejected"][0]["error"]
++    set_policy("UPDATE_REQUIRED", "9.0.0")
++    assert release.get_release(server_db.connect()).status == "UPDATE_REQUIRED"
++
++
++def test_the_policy_requires_a_device_token(srv):
++    assert srv.get("/v1/app/status").status_code == 401
++
++
++# --- administration ---------------------------------------------------------------------
++def test_set_release_validates_and_keeps_a_history(srv):
++    for bad in (
++        ("UPDATE_REQUIRED", None),  # version visée obligatoire
++        ("UPDATE_REQUIRED", "pas-une-version"),
++        ("N_IMPORTE_QUOI", "1.5.0"),
++    ):
++        with pytest.raises(release.ReleaseError):
++            set_policy(*bad)
++    with pytest.raises(release.ReleaseError, match="300"):
++        set_policy("UPDATE_AVAILABLE", "1.5.0", "x" * 301)
++    with pytest.raises(release.ReleaseError, match="https"):
++        set_policy("UPDATE_AVAILABLE", "1.5.0", "ok", "ftp://exemple.cm/x")
++    set_policy("UPDATE_AVAILABLE", "1.5.0", "  texte   avec  espaces ")
++    set_policy("UPDATE_REQUIRED", "1.5.0", "urgent")
++    assert set_policy("OK").target_version is None  # « OK » efface la version visée
++    history = [
++        (r["status"], r["changed_by"])
++        for r in sql("SELECT status, changed_by FROM app_release_history ORDER BY id")
++    ]
++    assert history == [("UPDATE_AVAILABLE", "test"), ("UPDATE_REQUIRED", "test"), ("OK", "test")]
++    assert (
++        sql("SELECT message FROM app_release_history ORDER BY id")[0]["message"]
++        == "texte avec espaces"
++    )
++
++
++def test_cli_shows_who_is_late(srv, capsys, monkeypatch):
++    status_of(srv, "1.3.0")
++    set_policy("UPDATE_REQUIRED", "1.5.0", "Obligatoire")
++    cli.main(["release-status"])
++    out = capsys.readouterr().out
++    assert "UPDATE_REQUIRED" in out and "1.5.0" in out and "en retard : clinique-1" in out
++    assert "en retard : admin-1" in out  # n'a jamais annoncé de version
++    assert cli.main(["set-release", "UPDATE_REQUIRED"]) == 1  # refusé : version manquante
++    assert "Refusé" in capsys.readouterr().out
++    assert cli.main(["set-release", "OK"]) == 0
++    cli.main(["list-devices"])
++    assert "v1.3.0" in capsys.readouterr().out

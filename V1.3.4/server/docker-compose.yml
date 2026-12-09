@@ -1,0 +1,38 @@
+# TEST : seulement l'API de synchronisation, branchée sur un PostgreSQL DÉJÀ en marche.
+# Pas de Caddy, pas de certificat : l'API répond en HTTP sur le port 8000.
+#
+#   cp .env.example .env     (renseigner DATABASE_URL)
+#   docker compose up -d --build
+#
+# (La version complète avec PostgreSQL + HTTPS est dans docker-compose.prod.yml.)
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Définir DATABASE_URL dans .env}
+    ports:
+      # Par défaut, joignable seulement depuis cette machine. Pour un autre poste du réseau,
+      # mettre API_BIND=0.0.0.0 dans .env.
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
+    extra_hosts:
+      # Permet d'atteindre le PostgreSQL de la machine hôte (port publié) depuis le conteneur,
+      # via « host.docker.internal » (nécessaire sous Linux).
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+# --- Variante : rejoindre le RÉSEAU Docker du conteneur PostgreSQL existant -----------------
+# (utile si son port n'est pas publié sur la machine). Retrouver le nom du réseau avec :
+#   docker inspect <conteneur_postgres> --format '{{json .NetworkSettings.Networks}}'
+# Puis décommenter ci-dessous, ajouter « networks: [pgnet] » dans le service api, et utiliser
+# le NOM DU CONTENEUR comme hôte dans DATABASE_URL (ex. @mon_postgres:5432).
+#
+# networks:
+#   pgnet:
+#     external: true
+#     name: NOM_DU_RESEAU_DU_POSTGRES

@@ -1,0 +1,395 @@
+diff -ruN a/server/README.md b/server/README.md
+--- a/server/README.md	2026-12-08 08:38:23.595624012 +0000
++++ b/server/README.md	2026-12-08 08:38:23.593949658 +0000
+@@ -48,6 +48,52 @@
+ 2. Pare-feu de la machine serveur, si actif (ex. ufw) : `sudo ufw allow from 192.168.0.0/16 to any port 8000 proto tcp`.
+ 3. Adresse de la machine serveur : `hostname -I`. Dans l'application des autres postes : `http://192.168.x.x:8000`.
+ 
++## Mises à jour imposées aux postes
++
++Le serveur décide si l'application doit être mise à jour. Un seul réglage, trois états :
++
++| Statut | Effet sur un poste **en retard** |
++|---|---|
++| `OK` | rien (aucun message) |
++| `UPDATE_AVAILABLE` | alerte : bandeau dans la barre latérale et une fenêtre d'information par session |
++| `UPDATE_REQUIRED` | blocage : écran « Mise à jour obligatoire », et le serveur refuse sa synchronisation (HTTP 426) |
++
++« En retard » = version installée **inférieure à la version visée** (`--version`). Un poste déjà à
++jour n'est jamais gêné, même si le statut reste `UPDATE_REQUIRED`.
++
++```bash
++# Annoncer une mise à jour (simple alerte)
++docker compose exec api python -m sync_server.cli set-release UPDATE_AVAILABLE \
++    --version 1.5.0 --message "Nouvelle version : ..." --url https://exemple.cm/pharmacie-1.5.0.exe
++
++# L'imposer (correctif de sécurité...) : les postes en retard sont bloqués
++docker compose exec api python -m sync_server.cli set-release UPDATE_REQUIRED \
++    --version 1.5.0 --message "Correctif de sécurité obligatoire."
++
++# Tout lever
++docker compose exec api python -m sync_server.cli set-release OK
++
++# Voir la politique en cours et les postes en retard ; versions de chaque poste
++docker compose exec api python -m sync_server.cli release-status
++docker compose exec api python -m sync_server.cli list-devices
++```
++
++Chaque changement est conservé dans `app_release_history`.
++
++**Procédure de publication**
++1. Changer `APP_VERSION` dans `app/core/version.py`, reconstruire l'exécutable.
++2. Distribuer l'exécutable aux postes.
++3. `set-release UPDATE_AVAILABLE --version <nouvelle>` pour prévenir ; plus tard, `UPDATE_REQUIRED`
++   quand les postes ont eu le temps de se mettre à jour. **Ne passez en `UPDATE_REQUIRED` qu'une fois
++   l'exécutable prêt à être distribué** : les caisses en retard sont bloquées.
++
++Précautions
++- Appliquer `sql/0005_release_policy.sql` **avant** de redémarrer l'API avec ce code.
++- La consigne est mémorisée sur le poste : hors ligne, un poste en retard reste bloqué.
++- Une vente en cours n'est jamais interrompue : le blocage s'affiche à l'écran suivant.
++- Un poste d'une version antérieure à cette fonction n'annonce pas sa version : il est traité comme
++  très ancien et bloqué dès `UPDATE_REQUIRED`.
++
+ ## Protocole (v1)
+ 
+ Authentification : `Authorization: Bearer <jeton du poste>`.
+@@ -56,6 +102,7 @@
+ |---|---|---|
+ | GET | `/health` | Disponibilité (publique) |
+ | GET | `/v1/whoami` | Poste identifié par le jeton |
++| GET | `/v1/app/status` | Politique de mise à jour applicable à ce poste (version lue dans `X-App-Version`) |
+ | POST | `/v1/sync/push` | Envoi d'un paquet (500 max) de changements, par `seq` croissant |
+ | GET | `/v1/sync/pull?after=N&limit=500` | Changements des **autres** postes après le curseur `N` |
+ 
+diff -ruN a/server/sync_server/api.py b/server/sync_server/api.py
+--- a/server/sync_server/api.py	2026-12-08 08:38:23.606214430 +0000
++++ b/server/sync_server/api.py	2026-12-08 08:38:23.604639868 +0000
+@@ -9,7 +9,7 @@
+ from fastapi import Depends, FastAPI, Header, HTTPException, Query
+ from pydantic import BaseModel, Field
+ 
+-from sync_server import sync
++from sync_server import release, sync
+ from sync_server.db import connect
+ from sync_server.security import hash_token
+ 
+@@ -33,26 +33,52 @@
+     id: int
+     code: str
+     role: str
++    app_version: str | None = None  # version annoncée par le poste (en-tête X-App-Version)
+ 
+ 
+-def current_device(conn: Conn, authorization: Annotated[str | None, Header()] = None) -> Device:
++def current_device(
++    conn: Conn,
++    authorization: Annotated[str | None, Header()] = None,
++    x_app_version: Annotated[str | None, Header()] = None,
++) -> Device:
+     if not authorization or not authorization.lower().startswith("bearer "):
+         raise HTTPException(401, "Jeton manquant.", headers={"WWW-Authenticate": "Bearer"})
+     token_hash = hash_token(authorization[7:].strip())
++    app_version = (x_app_version or "").strip()[:40] or None
+     row = conn.execute(
+-        "UPDATE devices SET last_seen_at = now() WHERE token_hash = %s AND active "
+-        "RETURNING id, code, role",
+-        (token_hash,),
++        "UPDATE devices SET last_seen_at = now(), app_version = COALESCE(%s, app_version) "
++        "WHERE token_hash = %s AND active RETURNING id, code, role",
++        (app_version, token_hash),
+     ).fetchone()
+     conn.commit()
+     if row is None:
+         raise HTTPException(401, "Jeton invalide ou poste révoqué.", headers={"WWW-Authenticate": "Bearer"})
+-    return Device(**row)
++    return Device(**row, app_version=app_version)
+ 
+ 
+ CurrentDevice = Annotated[Device, Depends(current_device)]
+ 
+ 
++def up_to_date_device(device: CurrentDevice, conn: Conn) -> Device:
++    """Poste autorisé à SYNCHRONISER : refus (HTTP 426) si une mise à jour est imposée et que ce
++    poste est en retard. Un poste qui n'annonce aucune version est considéré comme très ancien."""
++    policy = release.get_release(conn)
++    if release.evaluate(policy, device.app_version) == "UPDATE_REQUIRED":
++        raise HTTPException(
++            426,
++            detail={
++                "code": "UPDATE_REQUIRED",
++                "target_version": policy.target_version,
++                "message": policy.message,
++                "download_url": policy.download_url,
++            },
++        )
++    return device
++
++
++SyncDevice = Annotated[Device, Depends(up_to_date_device)]
++
++
+ class ChangeIn(BaseModel):
+     seq: int = Field(ge=1)
+     table: str = Field(min_length=1, max_length=64)
+@@ -76,8 +102,14 @@
+     return device
+ 
+ 
++@app.get("/v1/app/status")
++def app_status(device: CurrentDevice, conn: Conn) -> dict[str, Any]:
++    """Politique de mise à jour applicable à ce poste (sa version vient de X-App-Version)."""
++    return release.as_response(release.get_release(conn), device.app_version)
++
++
+ @app.post("/v1/sync/push")
+-def push(request: PushRequest, device: CurrentDevice, conn: Conn) -> dict[str, Any]:
++def push(request: PushRequest, device: SyncDevice, conn: Conn) -> dict[str, Any]:
+     seqs = [c.seq for c in request.changes]
+     if any(b <= a for a, b in zip(seqs, seqs[1:])):
+         raise HTTPException(422, "Les changements doivent être envoyés par `seq` strictement croissant.")
+@@ -89,7 +121,7 @@
+ 
+ @app.get("/v1/sync/pull")
+ def pull(
+-    device: CurrentDevice,
++    device: SyncDevice,
+     conn: Conn,
+     after: Annotated[int, Query(ge=0)] = 0,
+     limit: Annotated[int, Query(ge=1, le=MAX_BATCH)] = MAX_BATCH,
+diff -ruN a/server/sync_server/cli.py b/server/sync_server/cli.py
+--- a/server/sync_server/cli.py	2026-12-08 08:38:23.617377321 +0000
++++ b/server/sync_server/cli.py	2026-12-08 08:38:23.615700384 +0000
+@@ -14,7 +14,9 @@
+ 
+ from sync_server.db import connect
+ from sync_server.migrate import init_db
++from sync_server.release import ReleaseError, get_release, set_release
+ from sync_server.security import hash_token, new_token
++from sync_server.versions import is_older
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+@@ -25,6 +27,12 @@
+     create.add_argument("code")
+     create.add_argument("role", choices=["CLINIQUE", "ADMIN"])
+     sub.add_parser("list-devices")
++    sub.add_parser("release-status")
++    setter = sub.add_parser("set-release")
++    setter.add_argument("status", choices=["OK", "UPDATE_AVAILABLE", "UPDATE_REQUIRED"])
++    setter.add_argument("--version", help="version visée, ex. 1.4.0 (obligatoire sauf pour OK)")
++    setter.add_argument("--message", default="", help="texte affiché aux utilisateurs")
++    setter.add_argument("--url", default="", help="adresse de téléchargement de la mise à jour")
+     revoke = sub.add_parser("revoke-device")
+     revoke.add_argument("code")
+     args = parser.parse_args(argv)
+@@ -44,10 +52,37 @@
+             print(f"JETON (à copier maintenant, il ne sera plus affichable) : {token}")
+         elif args.command == "list-devices":
+             for row in conn.execute(
+-                "SELECT code, role, active, created_at, last_seen_at FROM devices ORDER BY id"
++                "SELECT code, role, active, created_at, last_seen_at, app_version "
++                "FROM devices ORDER BY id"
+             ):
+                 state = "actif" if row["active"] else "RÉVOQUÉ"
+-                print(f"{row['code']:20s} {row['role']:9s} {state:8s} vu: {row['last_seen_at']}")
++                version = row["app_version"] or "?"
++                print(
++                    f"{row['code']:20s} {row['role']:9s} {state:8s} v{version:8s} "
++                    f"vu: {row['last_seen_at']}"
++                )
++        elif args.command == "release-status":
++            current = get_release(conn)
++            print(f"Politique : {current.status}  (version visée : {current.target_version or '-'})")
++            if current.message:
++                print(f"Message   : {current.message}")
++            if current.download_url:
++                print(f"Adresse   : {current.download_url}")
++            late = [
++                r for r in conn.execute("SELECT code, app_version FROM devices WHERE active ORDER BY id")
++                if current.target_version and is_older(r["app_version"], current.target_version)
++            ]
++            for r in late:
++                print(f"  en retard : {r['code']} (version {r['app_version'] or 'inconnue'})")
++        elif args.command == "set-release":
++            try:
++                new = set_release(
++                    conn, args.status, args.version, args.message, args.url, changed_by="cli"
++                )
++            except ReleaseError as exc:
++                print(f"Refusé : {exc}")
++                return 1
++            print(f"Politique enregistrée : {new.status} (version visée : {new.target_version or '-'})")
+         elif args.command == "revoke-device":
+             n = conn.execute(
+                 "UPDATE devices SET active = FALSE WHERE code = %s", (args.code,)
+diff -ruN a/server/sync_server/release.py b/server/sync_server/release.py
+--- a/server/sync_server/release.py	1970-01-01 00:00:00.000000000 +0000
++++ b/server/sync_server/release.py	2026-12-08 08:38:23.626257632 +0000
+@@ -0,0 +1,85 @@
++"""Politique de mise à jour des postes (lecture, évaluation, modification)."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Any
++
++import psycopg
++
++from sync_server.versions import VALID, is_older
++
++STATUSES = ("OK", "UPDATE_AVAILABLE", "UPDATE_REQUIRED")
++
++
++class ReleaseError(Exception):
++    """Politique invalide."""
++
++
++@dataclass(frozen=True)
++class Release:
++    status: str
++    target_version: str | None
++    message: str
++    download_url: str
++
++
++def get_release(conn: psycopg.Connection) -> Release:
++    row = conn.execute(
++        "SELECT status, target_version, message, download_url FROM app_release WHERE id = 1"
++    ).fetchone()
++    return Release(row["status"], row["target_version"], row["message"], row["download_url"])
++
++
++def evaluate(release: Release, client_version: str | None) -> str:
++    """Statut qui s'applique à CE poste : un poste déjà à la version visée est OK."""
++    if release.status == "OK" or not is_older(client_version, release.target_version):
++        return "OK"
++    return release.status
++
++
++def as_response(release: Release, client_version: str | None) -> dict[str, Any]:
++    status = evaluate(release, client_version)
++    return {
++        "status": status,
++        "target_version": release.target_version,
++        "message": release.message if status != "OK" else "",
++        "download_url": release.download_url if status != "OK" else "",
++    }
++
++
++def set_release(
++    conn: psycopg.Connection,
++    status: str,
++    target_version: str | None = None,
++    message: str = "",
++    download_url: str = "",
++    changed_by: str = "cli",
++) -> Release:
++    if status not in STATUSES:
++        raise ReleaseError(f"Statut inconnu : {status} (attendu : {', '.join(STATUSES)}).")
++    message = " ".join(message.split())
++    download_url = download_url.strip()
++    if status == "OK":
++        target_version = None  # plus rien à imposer
++    else:
++        if not target_version or not VALID.match(target_version.strip()):
++            raise ReleaseError("Indiquez la version visée au format 1.4.0 (--version).")
++        target_version = target_version.strip()
++    if len(message) > 300:
++        raise ReleaseError("Le message ne doit pas dépasser 300 caractères.")
++    if download_url and not download_url.lower().startswith(("https://", "http://")):
++        raise ReleaseError("L'adresse de téléchargement doit commencer par https://.")
++
++    conn.execute(
++        "UPDATE app_release SET status = %s, target_version = %s, message = %s, "
++        "download_url = %s, updated_at = now(), updated_by = %s WHERE id = 1",
++        (status, target_version, message, download_url, changed_by),
++    )
++    conn.execute(
++        "INSERT INTO app_release_history "
++        "(status, target_version, message, download_url, changed_by) VALUES (%s, %s, %s, %s, %s)",
++        (status, target_version, message, download_url, changed_by),
++    )
++    conn.commit()
++    return get_release(conn)
+diff -ruN a/server/sync_server/sql/0005_release_policy.sql b/server/sync_server/sql/0005_release_policy.sql
+--- a/server/sync_server/sql/0005_release_policy.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/server/sync_server/sql/0005_release_policy.sql	2026-12-08 08:38:23.640972785 +0000
+@@ -0,0 +1,37 @@
++-- Politique de mise à jour des postes : le serveur indique si l'application doit être mise à jour.
++--
++-- app_release : UNE seule ligne, modifiée par l'équipe de développement (voir cli set-release).
++--   OK                 tout est à jour, aucun message.
++--   UPDATE_AVAILABLE   une mise à jour est disponible : les postes en retard affichent une alerte.
++--   UPDATE_REQUIRED    mise à jour nécessaire (correctif de sécurité...) : les postes en retard
++--                      sont bloqués et le serveur refuse leur synchronisation (HTTP 426).
++-- `target_version` est la version que les postes doivent avoir : un poste déjà à jour (ou plus
++-- récent) est considéré OK même si le statut reste UPDATE_REQUIRED.
++-- app_release_history : trace de chaque changement de politique.
++-- devices.app_version : dernière version annoncée par chaque poste (pour savoir qui est en retard).
++
++CREATE TABLE app_release (
++    id              INTEGER PRIMARY KEY CHECK (id = 1),
++    status          TEXT NOT NULL DEFAULT 'OK'
++                    CHECK (status IN ('OK', 'UPDATE_AVAILABLE', 'UPDATE_REQUIRED')),
++    target_version  TEXT,
++    message         TEXT NOT NULL DEFAULT '',
++    download_url    TEXT NOT NULL DEFAULT '',
++    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
++    updated_by      TEXT,
++    CHECK (status = 'OK' OR target_version IS NOT NULL)
++);
++
++INSERT INTO app_release (id) VALUES (1);
++
++CREATE TABLE app_release_history (
++    id              BIGSERIAL PRIMARY KEY,
++    status          TEXT NOT NULL,
++    target_version  TEXT,
++    message         TEXT NOT NULL DEFAULT '',
++    download_url    TEXT NOT NULL DEFAULT '',
++    changed_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
++    changed_by      TEXT
++);
++
++ALTER TABLE devices ADD COLUMN app_version TEXT;
+diff -ruN a/server/sync_server/sync.py b/server/sync_server/sync.py
+--- a/server/sync_server/sync.py	2026-12-08 08:38:23.652217131 +0000
++++ b/server/sync_server/sync.py	2026-12-08 08:38:23.650095152 +0000
+@@ -11,7 +11,9 @@
+ from psycopg.types.json import Jsonb
+ 
+ # Tables du serveur qui ne sont PAS des miroirs de tables de poste.
+-SERVER_TABLES = frozenset({"devices", "change_log", "server_migrations"})
++SERVER_TABLES = frozenset(
++    {"devices", "change_log", "server_migrations", "app_release", "app_release_history"}
++)
+ 
+ # Verrou consultatif : sérialise les envois pour que l'ordre de validation (commit) des
+ # transactions soit celui de `server_seq`. Sans cela, un poste pourrait lire le changement
+diff -ruN a/server/sync_server/versions.py b/server/sync_server/versions.py
+--- a/server/sync_server/versions.py	1970-01-01 00:00:00.000000000 +0000
++++ b/server/sync_server/versions.py	2026-12-08 08:38:23.659377431 +0000
+@@ -0,0 +1,22 @@
++"""Comparaison de versions « 1.4.0 » (chiffres séparés par des points)."""
++
++from __future__ import annotations
++
++import re
++
++_VERSION = re.compile(r"^\s*v?(\d+(?:\.\d+){0,3})")
++VALID = re.compile(r"^\d+(?:\.\d+){1,3}$")
++
++
++def parse_version(text: str | None) -> tuple[int, int, int, int]:
++    """(1, 4, 0, 0) pour « 1.4 » ; (0, 0, 0, 0) si absent ou illisible."""
++    match = _VERSION.match(text or "")
++    if match is None:
++        return (0, 0, 0, 0)
++    parts = [int(p) for p in match.group(1).split(".")]
++    parts += [0] * (4 - len(parts))
++    return (parts[0], parts[1], parts[2], parts[3])
++
++
++def is_older(version: str | None, target: str | None) -> bool:
++    return parse_version(version) < parse_version(target)

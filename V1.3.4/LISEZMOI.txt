@@ -1,0 +1,37 @@
+MISE À JOUR IMPOSÉE PAR LE SERVEUR (OK / mise à jour disponible / mise à jour nécessaire)
+=========================================================================================
+
+Pré-requis : stabilisation + étape 2 déjà installées (voir livraison_etape2.zip).
+
+Contenu
+  1_poste_maj_forcee.patch               côté application (poste)
+  serveur/2_serveur_maj_forcee.patch     côté serveur, à appliquer sur votre dossier server/
+  serveur/0005_release_policy.sql        migration PostgreSQL (table de politique)
+  serveur/sync_server/*.py               fichiers serveur COMPLETS (si le patch ne passe pas parce
+                                         que vous avez modifié les vôtres : comparez avant d'écraser)
+
+Ordre d'installation  (le serveur d'abord, la migration AVANT de redémarrer l'API)
+  0. Sauvegardes (bases SQLite des postes et base pharmacie_sync).
+
+  1. Migration serveur :
+       docker exec -i postgres_db psql -U alumbo -d pharmacie_sync < serveur/0005_release_policy.sql
+
+  2. Code serveur, depuis la racine du projet :
+       patch -p1 < serveur/2_serveur_maj_forcee.patch
+     puis redémarrer l'API :  docker compose up -d --build
+
+  3. Code poste, depuis la racine du projet :
+       patch -p1 < 1_poste_maj_forcee.patch
+     La version de l'application est dans app/core/version.py (APP_VERSION = "1.4.0") :
+     à changer à CHAQUE publication. Reconstruire l'exécutable, mettre les postes à jour.
+
+Utilisation (côté serveur)
+  docker compose exec api python -m sync_server.cli release-status
+  docker compose exec api python -m sync_server.cli set-release UPDATE_AVAILABLE --version 1.5.0 \
+        --message "Nouvelle version : ..." --url https://.../pharmacie-1.5.0.exe
+  docker compose exec api python -m sync_server.cli set-release UPDATE_REQUIRED --version 1.5.0 \
+        --message "Correctif de sécurité obligatoire."
+  docker compose exec api python -m sync_server.cli set-release OK
+
+Ne passez en UPDATE_REQUIRED qu'une fois l'exécutable prêt à être distribué : les caisses en retard
+sont bloquées (hors ligne comprises).
